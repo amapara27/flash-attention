@@ -73,31 +73,10 @@ the end.
 
 The target design (stage 10) with the memory level each piece lives in:
 
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "DejaVu Sans, Verdana, Segoe UI, sans-serif", "fontSize": "14px", "lineColor": "#94a3b8", "primaryTextColor": "#334155", "textColor": "#334155", "edgeLabelBackground": "#e2e8f0", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 26, "rankSpacing": 38, "padding": 12}}}%%
-flowchart TB
-  IN[("<b>Q, K, V</b><br/>global memory")]
-  SM1("<b>Qs, Ks, Vs</b><br/>shared memory")
-  subgraph CHIP["registers + tensor cores · per warp"]
-    direction LR
-    M1(["<b>mma.sync</b><br/>S = Q·Kᵀ"]) --> SM("<b>softmax</b><br/>m, ℓ") --> M2(["<b>mma.sync</b><br/>O += P·V"])
-  end
-  OUT[("<b>O</b><br/>global memory")]
-
-  IN -->|"K, V via cp.async"| SM1
-  SM1 -->|"fragments"| CHIP
-  CHIP -->|"÷ ℓ, once"| OUT
-
-  classDef hbm fill:#475569,stroke:#475569,color:#ffffff
-  classDef smem fill:#0f766e,stroke:#0f766e,color:#ffffff,rx:10,ry:10
-  classDef reg fill:#6a4ce2,stroke:#6a4ce2,color:#ffffff,rx:10,ry:10
-  classDef tc fill:#c2410c,stroke:#c2410c,color:#ffffff
-  class IN,OUT hbm
-  class SM1 smem
-  class SM reg
-  class M1,M2 tc
-  style CHIP fill:transparent,stroke:#a78bfa,stroke-width:1.5px,stroke-dasharray:6 4,rx:10,ry:10
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/dataflow_dark.svg">
+  <img alt="Q, K and V come from global memory into shared memory (K and V via cp.async), fragments feed mma.sync for S = QKᵀ on tensor cores, the online softmax runs in registers, a second mma.sync computes O += P·V with P straight from registers, the loop repeats for the next K/V tile, and O is divided by ℓ and written to global memory once." src="docs/diagrams/dataflow_light.svg">
+</picture>
 
 Q and O cross the chip boundary once per block, K and V once per tile, and S and P never leave the chip.
 
@@ -111,41 +90,10 @@ Q and O cross the chip boundary once per block, K and V once per tile, and S and
 No kernel was written before a reference existed, and no optimisation was kept before it passed the gate and was
 profiled:
 
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "DejaVu Sans, Verdana, Segoe UI, sans-serif", "fontSize": "14px", "lineColor": "#94a3b8", "primaryTextColor": "#334155", "textColor": "#334155", "edgeLabelBackground": "#e2e8f0", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 26, "rankSpacing": 38, "padding": 12}}}%%
-flowchart TB
-  subgraph PY["1 · ground truth · PyTorch"]
-    direction LR
-    A("<b>attention.py</b><br/>softmax(QKᵀ)·V, checked vs SDPA") --> B("<b>flash_attention.py</b><br/>tiled online softmax")
-    B --> C("<b>dump_trace.py</b><br/>fixtures + per-tile traces")
-  end
-
-  subgraph CHECK["2 · correctness"]
-    direction LR
-    D("<b>make_refs.cu</b><br/>fp64 CPU reference") --> E(["<b>run_gate.py</b><br/>every stage × tile"])
-    E -.->|"FAIL"| X("<b>diff the traces</b><br/>find the bad tile")
-  end
-
-  subgraph MEASURE["3 · measurement"]
-    direction LR
-    F("<b>run_ncu.py</b><br/>69 metrics · median of 5") --> G("<b>summarize.py</b><br/>summary.csv") --> H("<b>make_charts.py</b><br/>charts/")
-  end
-
-  PY --> CHECK
-  CHECK -->|"PASS"| MEASURE
-
-  classDef py fill:#2563eb,stroke:#2563eb,color:#ffffff,rx:10,ry:10
-  classDef chk fill:#15803d,stroke:#15803d,color:#ffffff,rx:10,ry:10
-  classDef fail fill:transparent,stroke:#dc2626,stroke-width:1.5px,stroke-dasharray:5 4,color:#dc2626,rx:10,ry:10
-  classDef mes fill:#c2410c,stroke:#c2410c,color:#ffffff,rx:10,ry:10
-  class A,B,C py
-  class D,E chk
-  class X fail
-  class F,G,H mes
-  style PY fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
-  style CHECK fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
-  style MEASURE fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/verification_dark.svg">
+  <img alt="PyTorch reference, checked against SDPA, produces fixtures and per-tile traces; fp64 CPU references feed the correctness gate, which runs every stage and tile; on PASS the config is profiled with 69 Nsight Compute metrics and summarised into results and charts; on FAIL the traces are diffed to find the bad tile." src="docs/diagrams/verification_light.svg">
+</picture>
 
 1. **Reference first.** The PyTorch tiled reference is verified against a manual attention *and* PyTorch SDPA before
    any CUDA exists. It can emit `(m, ℓ, O_acc, corr, rowsum)` per tile, so a kernel mismatch points at one iteration.
@@ -160,46 +108,13 @@ flowchart TB
 
 Each stage fixed what the previous profile pointed at, and several problems were only fixed stages later:
 
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "DejaVu Sans, Verdana, Segoe UI, sans-serif", "fontSize": "14px", "lineColor": "#94a3b8", "primaryTextColor": "#334155", "textColor": "#334155", "edgeLabelBackground": "#e2e8f0", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 26, "rankSpacing": 38, "padding": 12}}}%%
-flowchart TB
-  subgraph E1["correct first · 1 head"]
-    direction LR
-    S1("<b>1 · Tiled</b><br/>3.42 ms · non-causal") --> S2("<b>2 · Causal mask</b><br/>8.82 ms · 0.39×")
-    S2 --> S3("<b>3 · Tile skipping</b><br/>7.39 ms · 1.19×")
-    S3 --> S4("<b>4 · Multi-head</b><br/>18.20 ms on 4 heads")
-  end
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ladder_dark.svg">
+  <img alt="The ten stages in order with their best times: 1 tiled 3.42 ms non-causal, 2 causal mask 8.82 ms (slower), 3 tile skipping 7.39 ms, 4 multi-head 18.20 ms on 4 heads, 5 S in registers 4.55 ms (4.00×), 6 warp partitioning 5.26 ms (slower), 7 fp16 storage 3.80 ms, 8 double buffering 2.74 ms, 9 WMMA QKᵀ 2.66 ms, 10 mma.sync in progress." src="docs/diagrams/ladder_light.svg">
+</picture>
 
-  subgraph E2["memory access · 4 heads"]
-    direction LR
-    S5("<b>5 · S in registers</b><br/>4.55 ms · 4.00×<br/><i>also undoes stage 2</i>") --> S6("<b>6 · Warp partitioning</b><br/>5.26 ms · 0.86×")
-    S6 --> S7("<b>7 · fp16 storage</b><br/>3.80 ms · 1.38×")
-  end
-
-  subgraph E3["latency and tensor cores · 4 heads"]
-    direction LR
-    S8("<b>8 · Double buffering</b><br/>2.74 ms · 1.39×") --> S9("<b>9 · WMMA QKᵀ</b><br/>2.66 ms · 1.03×")
-    S9 --> S10("<b>10 · mma.sync</b><br/>in progress")
-  end
-
-  E1 --> E2
-  E2 --> E3
-
-  classDef base fill:#64748b,stroke:#64748b,color:#ffffff,rx:10,ry:10
-  classDef faster fill:#15803d,stroke:#15803d,color:#ffffff,rx:10,ry:10
-  classDef slower fill:#dc2626,stroke:#dc2626,color:#ffffff,rx:10,ry:10
-  classDef wip fill:transparent,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 4,color:#64748b,rx:10,ry:10
-  class S1,S4 base
-  class S3,S5,S7,S8,S9 faster
-  class S2,S6 slower
-  class S10 wip
-  style E1 fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
-  style E2 fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
-  style E3 fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
-```
-
-Best tile per stage: 1 head through stage 3, 4 heads from stage 4; × is the speedup over the stage before. Green got
-faster, red got *slower*, grey added a feature. Stage 5's unroll also fixed the Q re-reads stage 2 introduced.
+Best tile per stage: 1 head through stage 3, 4 heads from stage 4; × is the speedup over the stage before. Red stages
+got *slower*; stage 5's unroll also fixed the Q re-reads stage 2 introduced.
 
 | # | Stage | What changed | Kernel |
 |---|---|---|---|
@@ -351,6 +266,7 @@ fix is to stop the loop at the block's last non-skipped tile.
 │   └── flash_attention_mma.cuh #   stage 10, in progress: mma.sync tensor cores
 ├── learning/
 │   └── mma_layout.cu           # one-warp m16n8k16 fragment-layout test
+├── docs/diagrams/              # README diagrams (make_diagrams.py -> light + dark SVGs)
 ├── benchmarks/                 # one harness for every stage: gate, profile, time, charts
 │   ├── README.md               #   method and how to reproduce
 │   ├── RESULTS.md              #   full results and per-stage write-ups
