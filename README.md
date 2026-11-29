@@ -74,107 +74,33 @@ the end.
 The target design (stage 10) with the memory level each piece lives in:
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "14px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 34, "padding": 10}}}%%
 flowchart TB
-  subgraph HBM["Global memory (HBM) · [B, N, H, D] · fp16"]
+  IN[("<b>Q, K, V</b><br/>global memory")]
+  SM1["<b>Qs, Ks, Vs</b><br/>shared memory"]
+  subgraph CHIP["Registers + tensor cores · per warp"]
     direction LR
-    Q[("Q")]
-    K[("K")]
-    V[("V")]
+    M1(["<b>mma.sync</b><br/>S = Q·Kᵀ"]) --> SM["<b>softmax</b><br/>m, ℓ"] --> M2(["<b>mma.sync</b><br/>O += P·V"])
   end
+  OUT[("<b>O</b><br/>global memory")]
 
-  subgraph SMEM["Shared memory · one thread block, B_r query rows"]
-    direction LR
-    Qs["<b>Qs</b><br/>B_r × d · loaded once"]
-    Ks["<b>Ks</b> × 2 buffers<br/>tile j + prefetch j+1"]
-    Vs["<b>Vs</b> × 2 buffers<br/>tile j + prefetch j+1"]
-  end
-
-  subgraph CHIP["Registers + tensor cores · one warp, 16 query rows"]
-    direction LR
-    MMA1{{"<b>mma.sync</b><br/>S = Q·Kᵀ"}} --> S["<b>S</b><br/>fp32 accumulators"]
-    S --> SM["<b>online softmax</b><br/>mask · row max · rescale m, ℓ"]
-    SM --> P["<b>P</b><br/>fp16, same registers"]
-    P --> MMA2{{"<b>mma.sync</b><br/>O += P·V"}}
-    MMA2 --> OA["<b>O_acc</b><br/>fp32"]
-  end
-
-  OUT[("O · HBM · fp32")]
-
-  Q -->|"once per block"| Qs
-  K -->|"cp.async, every tile"| Ks
-  V -->|"cp.async, every tile"| Vs
-  Qs --> MMA1
-  Ks --> MMA1
-  Vs --> MMA2
-  OA -->|"÷ ℓ, once per block"| OUT
+  IN -->|"K, V via cp.async"| SM1
+  SM1 -->|"fragments"| CHIP
+  CHIP -->|"÷ ℓ, once"| OUT
 
   classDef hbm fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
   classDef smem fill:#ccfbf1,stroke:#0f766e,stroke-width:1.5px,color:#042f2e
   classDef reg fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#2e1065
-  classDef tc fill:#ffedd5,stroke:#c2410c,stroke-width:2px,color:#431407
-  class Q,K,V,OUT hbm
-  class Qs,Ks,Vs smem
-  class S,SM,P,OA reg
-  class MMA1,MMA2 tc
-  style HBM fill:#f1f5f9,stroke:#94a3b8
-  style SMEM fill:#f0fdfa,stroke:#5eead4
+  classDef tc fill:#ffedd5,stroke:#c2410c,stroke-width:1.5px,color:#431407
+  class IN,OUT hbm
+  class SM1 smem
+  class SM reg
+  class M1,M2 tc
   style CHIP fill:#f5f3ff,stroke:#c4b5fd
 ```
 
-Read it top to bottom: inputs come down from HBM (grey) into shared memory (teal), the two matmuls run on tensor cores
-(orange), and the softmax works on the same registers in between (purple). Q and O cross the chip boundary once per
-block, K and V once per tile, and S and P never leave the chip.
+Q and O cross the chip boundary once per block, K and V once per tile, and S and P never leave the chip.
 
-One K/V iteration of that loop, in order:
-
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "actorBkg": "#ffffff", "actorBorder": "#475569", "actorTextColor": "#0f172a", "signalColor": "#475569", "signalTextColor": "#0f172a", "noteBkgColor": "#ffffff", "noteBorderColor": "#94a3b8", "noteTextColor": "#0f172a", "loopTextColor": "#0f172a", "labelBoxBkgColor": "#ffffff", "labelBoxBorderColor": "#94a3b8", "labelTextColor": "#0f172a"}, "sequence": {"mirrorActors": false, "messageAlign": "left", "boxMargin": 8, "noteMargin": 8}}}%%
-sequenceDiagram
-  box rgb(241, 245, 249) Memory
-    participant G as Global memory
-    participant SH as Shared memory
-  end
-  box rgb(245, 243, 255) One warp
-    participant W as Registers
-    participant TC as Tensor cores
-  end
-
-  rect rgb(204, 251, 241)
-    Note over G,SH: 1 · Prefetch, overlapping everything below
-    G-)SH: cp.async K, V tile j+1 into the other buffer
-    SH-->>W: wait_prior(1) + __syncthreads: tile j ready
-  end
-
-  rect rgb(255, 237, 213)
-    Note over W,TC: 2 · S = Q·Kᵀ
-    loop every 16 × 8 piece of S
-      SH->>W: K fragments
-      W->>TC: mma.sync
-      TC-->>W: S accumulators
-    end
-  end
-
-  rect rgb(237, 233, 254)
-    Note over W: 3 · Online softmax, registers only
-    W->>W: scale + causal mask, row max (2 shuffles)
-    W->>W: rescale O_acc and ℓ, P = exp2(S − m)
-  end
-
-  rect rgb(255, 237, 213)
-    Note over W,TC: 4 · O += P·V
-    loop every 16 × 8 piece of O
-      SH->>W: V fragments
-      W->>TC: mma.sync, P straight from registers
-      TC-->>W: O accumulators
-    end
-  end
-
-  W-->>SH: 5 · __syncthreads: buffer j free for tile j+2
-```
-
-The last barrier is the one the first WMMA commit dropped: without it, a fast warp's `cp.async` for tile j+2
-overwrites a buffer a slow warp is still reading.
 
 ---
 
@@ -186,7 +112,7 @@ No kernel was written before a reference existed, and no optimisation was kept b
 profiled:
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "14px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 34, "padding": 10}}}%%
 flowchart TB
   subgraph PY["1 · Ground truth · PyTorch"]
     direction LR
@@ -237,7 +163,7 @@ flowchart TB
 Each stage fixed what the previous profile pointed at, and several problems were only fixed stages later:
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "14px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 34, "padding": 10}}}%%
 flowchart TB
   subgraph E1["Correct first · 1 head"]
     direction LR
@@ -345,7 +271,7 @@ Nsight Compute duration at base clocks; boost-clock wall time in brackets. Stage
 - **Tensor cores halved the FMAs and bought 3%.** `QKᵀ` uses 3.6% of tensor-pipe capacity; scalar P·V and the round trip
   of S through shared memory dominate. That's what stage 10 removes.
 - **Profiling caught a race.** The first WMMA kernel produced wrong output whenever a block had more than one warp;
-  `compute-sanitizer --tool racecheck` confirmed a missing barrier (see the sequence diagram above).
+  `compute-sanitizer --tool racecheck` confirmed a missing end-of-loop barrier: a fast warp's `cp.async` overwrote K/V a slow warp was still reading.
 
 ### Tile size
 
@@ -385,36 +311,6 @@ the N × N matrix FlashAttention avoids. It's a temporary step so the new fragme
 softmax changes. It still costs a round trip of every score through shared memory (61% bank conflicts in stage 9), and it
 goes away when the softmax runs on the accumulator registers and P feeds the second `mma.sync` directly.
 
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
-flowchart TB
-  subgraph NOW["Stage 10 · mma.sync"]
-    direction LR
-    A["<b>Layout test</b><br/>one warp, one mma"] --> B["<b>QKᵀ on mma.sync</b><br/>S via smem for now"]
-    B --> C["<b>Q fragments</b><br/>loaded once"]
-    C --> D["<b>Softmax in registers</b><br/>S never in smem"]
-    D --> E["<b>P·V on mma.sync</b><br/>P from registers"]
-  end
-
-  subgraph NEXT["After stage 10"]
-    direction LR
-    F["<b>ldmatrix</b><br/>+ .trans for V"] --> G["<b>Swizzled smem</b><br/>no fragment conflicts"]
-    H["<b>Skip-aware prefetch</b><br/>stop loading skipped tiles"]
-  end
-
-  NOW --> NEXT
-
-  classDef done fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#052e16
-  classDef todo fill:#dbeafe,stroke:#1d4ed8,stroke-width:1.5px,color:#172554
-  classDef later fill:#f8fafc,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 4,color:#0f172a
-  class A,B done
-  class C,D,E todo
-  class F,G,H later
-  style NOW fill:#f8fafc,stroke:#cbd5e1
-  style NEXT fill:#f8fafc,stroke:#cbd5e1
-```
-
-Green is done, blue is the rest of stage 10, dashed is next. Each step passes the correctness gate before the next begins.
 
 ### Known issue
 

@@ -22,15 +22,18 @@ OUT = ROOT / "charts"
 DPI = 200
 PX = DPI / 100            # 1 "CSS px" in output pixels
 
+# Palette matches the README diagrams: slate neutrals, green = faster, red = slower, teal ramp.
+# Stall categories reuse the diagram roles where they map (teal = shared memory, blue = global memory, orange = pipe);
+# categorical order validated with the dataviz validator in both modes (CVD and normal-vision separation pass).
 THEMES = {
-    "light": dict(surface="#fcfcfb", ink="#0b0b0b", ink2="#52514e", muted="#898781", grid="#e1e0d9",
-                  axis="#c3c2b7", other="#b9b8b1",
-                  series=["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7"],
-                  ramp=["#86b6ef", "#5598e7", "#2a78d6", "#1c5cab", "#104281"]),
-    "dark": dict(surface="#1a1a19", ink="#ffffff", ink2="#c3c2b7", muted="#898781", grid="#2c2c2a",
-                 axis="#383835", other="#5f5e5a",
-                 series=["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9"],
-                 ramp=["#184f95", "#256abf", "#3987e5", "#6da7ec", "#9ec5f4"]),
+    "light": dict(surface="#f8fafc", ink="#0f172a", ink2="#475569", muted="#64748b", grid="#e2e8f0",
+                  axis="#cbd5e1", other="#94a3b8", faster="#16a34a", slower="#dc2626",
+                  series=["#00b894", "#257de0", "#f47230", "#6a4ce2", "#f2a600", "#ee7fac", "#008a17"],
+                  ramp=["#99f6e4", "#5eead4", "#14b8a6", "#0f766e", "#134e4a"]),
+    "dark": dict(surface="#0d1117", ink="#f8fafc", ink2="#cbd5e1", muted="#94a3b8", grid="#1e293b",
+                 axis="#334155", other="#475569", faster="#22c55e", slower="#f87171",
+                 series=["#00a888", "#338ced", "#e76624", "#9887ef", "#d28e05", "#e24d8b", "#0aac23"],
+                 ramp=["#134e4a", "#115e59", "#0d9488", "#2dd4bf", "#99f6e4"]),
 }
 
 STAGES = [   # (summary.csv stage, label)
@@ -148,8 +151,8 @@ def progression(rows, theme):
            f"({float(a0['ncu_ms']) / float(a_end['ncu_ms']):.1f}×), {float(b0['ncu_ms']):.2f} → "
            f"{float(b_end['ncu_ms']):.2f} ms on 4 heads ({float(b0['ncu_ms']) / float(b_end['ncu_ms']):.1f}×). "
            "Best tile per stage; not every stage helped.")
-    legend_row(fig, t, [(t["series"][0], "Faster than the previous stage"),
-                        (t["series"][1], "Slower than the previous stage"),
+    legend_row(fig, t, [(t["faster"], "Faster than the previous stage"),
+                        (t["slower"], "Slower than the previous stage"),
                         (t["other"], "Non-causal reference")], 0.04, 0.80)
 
     n = len(STAGES)
@@ -182,7 +185,7 @@ def progression(rows, theme):
             if stage == "01_tiled":
                 color = t["other"]
             else:
-                color = t["series"][1] if (prev is not None and v > prev) else t["series"][0]
+                color = t["slower"] if (prev is not None and v > prev) else t["faster"]
             hbar(ax, i, 0, v, h, color)
             x = v + 6 * PX / pxx
             ms = ax.text(x, i, f"{v:.2f} ms", fontsize=9.5, color=t["ink"], va="center")
