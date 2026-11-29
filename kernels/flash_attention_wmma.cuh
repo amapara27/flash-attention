@@ -13,20 +13,17 @@
 
 using namespace nvcuda;
 
-// flash attention kernel for a single tile, but laid some ground work for multiple tiles and blocks
+// FA2 forward - one block per B_r query rows, streams all K/V tiles, grid y / z = head / batch
 // B_r - query rows a single block owns, B_c keys per tile
-template <int H, int B_r, int B_c, int D_K, int D_V, bool causal, typename T = float>
+template <int H, int B_r, int B_c, int D_K, int D_V, bool causal, typename T = __half>
 __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
     // matrix dims: [Batches (B), Sequence Length (N), Attention Head (H), Dimensionality (D)]                                                                                                                                                                                                                          
 
-    // one thread per row (unnecessary for one block, but keeping for increased size)
-    // int tid = blockIdx.x * blockDim.x + threadIdx.x;
-
     // wmma indexing vals
     int warp_id = threadIdx.x / 32;
-    int warp_row_base = warp_id * 16; // B_r = 128, 8 warps per block, each warp does 16 rows of B_r
+    int warp_row_base = warp_id * 16; // each warp does 16 rows of B_r (B_r / 16 warps per block)
 
-    // old vals used to index row by thread - wmma uses warps to index
+    // per thread row indexing - still used for the mask, softmax, P @ V and the write
     // warp partitioning: two threads per row
     int lane = threadIdx.x % 32;
     int local_row = lane / 2; 
@@ -68,7 +65,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
     V += vo_off;
     O += vo_off;
 
-    // each thread calculates half of a row of S, O
+    // S comes from the tensor cores - each thread owns half of the cols of O
     const int tm = 1;
     const int tn_s = B_c;
     const int tn_o = D_V / 2; // each thread computes the final dp of D_V / 2 elements in O_acc
@@ -76,7 +73,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
     // matmul accumulator for O (S is now in smem)
     float O_acc[tm * tn_o] = {0.0f}; // each thread 
 
-    // each warp does B_r / thread per warp rows
+    // running max and sum per row - each pair of threads owns one row
     float m = -CUDART_INF_F;
     float ell = 0.0f;
 
@@ -85,7 +82,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
     // expf does the conversion per call, change once here to mitigate that 
     float scale = rsqrtf((float)D_K) * 1.4426950408889634f; 
 
-    // smem registers
+    // smem tiles
     __shared__ __half Qs[B_r * D_K];
     // two arrays for double buffering
     // align to 16 bytes - casting later
@@ -95,14 +92,14 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
     __shared__ float S_smem[B_r * B_c];
 
     // wmma allocation for q and k - loading 16 x 16 tiles
-    // takes in fp16 - outputs fp16
+    // takes in fp16 - accumulates and outputs fp32
     wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> q_frag;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> k_frag; // column major - read transposed
 
     const int s_tiles = B_c / 16;
-    wmma::fragment<wmma::accumulator, 16,16,16, float> s_frag[s_tiles]; // 2 since B_c = 32 (32 / 16 rows = 2)
+    wmma::fragment<wmma::accumulator, 16,16,16, float> s_frag[s_tiles]; // B_c / 16 key col tiles
 
-    // load Q into sram - each thread loads in a column
+    // load Q into sram - threads stride through the tile (idx += blockDim.x)
     // loads are now indexed by block-local threads
     for (int idx = threadIdx.x; idx < B_r * D_K; idx += blockDim.x) {
         // multi block indexing
@@ -213,7 +210,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
                 int g_row = (iter + 1) * B_c + row;
 
                 // padding to allow various dim sizes
-                // convert fp32 to fp16 vals
+                // raw 16 byte copy - inputs are already fp16
                 if (g_row < N) {
                     __pipeline_memcpy_async(reinterpret_cast<float4*>(&Vs[(iter + 1) % 2][row * D_V + col]),
                         reinterpret_cast<const float4*>(&V[g_row * stride_n_vo + col]), sizeof(float4));
@@ -246,10 +243,6 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
         // need to check skip condition before prefetched loads (will optimize soon) - no point in loading if vals get skipped
         if (skip) continue;
 
-        // guarding from inactive threads
-        // tile might be too short (less cols than the others) - doesn't overwrite
-        // int cols = min(B_c, N - iter * B_c);
-
 
         // First matmul: S matrix calculation - Q @ K.T
         // MMA version - Tensor Cores
@@ -258,7 +251,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
             // loads Q from smem, 3rd argument D_K (leading dimension - stride between rows)
             wmma::load_matrix_sync(q_frag, &Qs[warp_row_base * D_K + k], D_K);
 
-            // matmul - iterates twice to access s_tiles = B_c / 16 rows per warp tile (2 with B_C = 32)
+            // matmul - one fragment per 16 key col tile (s_tiles = B_c / 16)
             // double buffering: iter % 2
             #pragma unroll
             for (int i = 0; i < s_tiles; ++i) {
@@ -270,7 +263,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
         // store S fragments in smem
         # pragma unroll
         for (int i = 0; i < s_tiles; ++i) {
-            // warp_row_base * B_C = 32 row chunk, i * 16 gets the 16 row segment within the 32 chunk
+            // warp_row_base * B_c - start of the warp's 16 rows, i * 16 - start of the 16 key cols
             wmma::store_matrix_sync(&S_smem[warp_row_base * B_c + i * 16], s_frag[i], B_c, wmma::mem_row_major);
         }
 
@@ -318,7 +311,7 @@ __global__ void flash_attention_wmma(T *Q, T *K, T *V, float *O, int N) {
 
             // Second matmul: compute O - only calc P per element, no need for storage
             // can now use B_c since padding is implemented - extra cols won't have an impact
-            // warp partitioning: each thread does half of its row
+            // warp partitioning: each thread uses every key col, writes half of its row of O
             #pragma unroll
             for (int col = 0; col < B_c; ++col) {
                 float P = exp2f(S_smem[row_idx * B_c + col] - m_new);

@@ -8,14 +8,11 @@
 
 #define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
 
-// flash attention kernel for a single tile, but laid some ground work for multiple tiles and blocks
+// FA2 forward - one block per B_r query rows, streams all K/V tiles, grid y / z = head / batch
 // B_r - query rows a single block owns, B_c keys per tile
 template <int H, int B_r, int B_c, int D_K, int D_V, bool causal, typename T = __half>
 __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
     // matrix dims: [Batches (B), Sequence Length (N), Attention Head (H), Dimensionality (D)]                                                                                                                                                                                                                          
-
-    // one thread per row (unnecessary for one block, but keeping for increased size)
-    // int tid = blockIdx.x * blockDim.x + threadIdx.x;
 
     // warp partitioning: two threads per row
     int row_idx = threadIdx.x / 2; 
@@ -45,14 +42,14 @@ __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
     V += vo_off;
     O += vo_off;
 
-    // each thread calculates half of a row of S, O
+    // each thread does half of every dot product in its row of S, and half of the cols of O
     const int tm = 1;
     const int tn_s = B_c;
     const int tn_o = D_V / 2; // each thread computes the final dp of D_V / 2 elements in O_acc
 
     // matmul accumulator registers - per thread
     float S[tm * tn_s]; // warp partitioning makes each element a partial sum - needs shuffling
-    float O_acc[tm * tn_o] = {0.0f}; // each thrad 
+    float O_acc[tm * tn_o] = {0.0f}; // each thread 
     float m = -CUDART_INF_F;
     float ell = 0;
 
@@ -61,7 +58,7 @@ __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
     // expf does the conversion per call, change once here to mitigate that 
     float scale = rsqrtf((float)D_K) * 1.4426950408889634f; 
 
-    // smem registers
+    // smem tiles
     __shared__ __half Qs[B_r * D_K];
     // two arrays for double buffering
     // align to 16 bytes - casting later
@@ -72,7 +69,7 @@ __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
     // allows for variety of dimensions
     bool active = q_idx < N;
 
-    // load Q into sram - each thread loads in a column
+    // load Q into sram - threads stride through the tile (idx += blockDim.x)
     // loads are now indexed by block-local threads
     for (int idx = threadIdx.x; idx < B_r * D_K; idx += blockDim.x) {
         // multi block indexing
@@ -179,7 +176,7 @@ __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
                 int g_row = (iter + 1) * B_c + row;
 
                 // padding to allow various dim sizes
-                // convert fp32 to fp16 vals
+                // raw 16 byte copy - inputs are already fp16
                 if (g_row < N) {
                     __pipeline_memcpy_async(reinterpret_cast<float4*>(&Vs[(iter + 1) % 2][row * D_V + col]),
                         reinterpret_cast<const float4*>(&V[g_row * stride_n_vo + col]), sizeof(float4));
@@ -214,8 +211,6 @@ __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
 
         // guarding from inactive threads
         if (active) {
-            // tile might be too short (less cols than the others) - doesn't overwrite
-            // int cols = min(B_c, N - iter * B_c);
 
 
             // First matmul: S matrix calculation - Q @ K.T
@@ -277,7 +272,7 @@ __global__ void flash_attention(T *Q, T *K, T *V, float *O, int N) {
 
                 // Second matmul: compute O - only calc P per element, no need for storage
                 // can now use B_c since padding is implemented - extra cols won't have an impact
-                // warp partitioning: each thread does half of its row
+                // warp partitioning: each thread uses every key col, writes half of its row of O
                 #pragma unroll
                 for (int col = 0; col < B_c; ++col) {
                     float P = exp2f(S[col] - m_new);
