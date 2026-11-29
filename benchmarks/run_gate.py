@@ -51,7 +51,7 @@ def main():
     stages = [int(s) for s in sys.argv[1:]] or list(STAGES)
     rows = []
     for s in stages:
-        repeats = 10 if s in (9, 91) else 3
+        repeats = 10 if s in (9, 10) else 3
         for wl in STAGE_WORKLOADS[s]:
             fixture, causal = WORKLOADS[wl]
             for br, bc in TILES:

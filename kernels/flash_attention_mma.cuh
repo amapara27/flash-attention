@@ -1,0 +1,401 @@
+#pragma once
+
+#include <cassert>
+
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+#include <math_constants.h>
+#include <cuda_fp16.h>
+#include <cuda_pipeline.h>
+#include <cstdint>
+
+#define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
+
+// stage 10 - QK^T on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
+// S still goes through S_smem for the scalar softmax and P @ V
+// TODO(10c-e) - remaining steps, TODO(fa2) - later fixes
+
+// mma wrapper - d = a * b + d, accumulates in place ("+f" = read and write)
+// a, b are packed half2 regs ("r"), d is fp32 ("f")
+__device__ __forceinline__ void mma_16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// FA2 forward - one block per B_r query rows, streams all K/V tiles, grid y / z = head / batch
+// B_r - query rows a single block owns, B_c keys per tile
+template <int H, int B_r, int B_c, int D_K, int D_V, bool causal, typename T = __half>
+__global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
+    // matrix dims: [Batches (B), Sequence Length (N), Attention Head (H), Dimensionality (D)]                                                                                                                                                                                                                          
+
+    // warp indexing vals
+    int warp_id = threadIdx.x / 32;
+    int warp_row_base = warp_id * 16; // each warp does 16 rows of B_r (B_r / 16 warps per block)
+
+    // per thread row indexing - still used for the mask, softmax, P @ V and the write
+    // warp partitioning: two threads per row
+    // TODO(10d): local_row, row_half, col_start, row_idx, q_idx are the 2 threads per row scheme - each lane
+    //            owns rows g and g + 8 in the mma layout, so these go once the softmax moves onto the s regs
+    // TODO(10e): v_start goes too once O is accumulated in C layout
+    int lane = threadIdx.x % 32;
+    int local_row = lane / 2; 
+    int row_half = lane % 2; // which half the lane starts at
+
+    // mma fragment layout - g picks rows g and g + 8, t picks the col pair 2t, 2t + 1
+    int g = lane >> 2;  // 0..7
+    int t = lane & 3; // 0..3
+
+    // cols the lane starts at
+    int col_start = row_half * (B_c / 2); // which col the lane starts at for S
+    int v_start = row_half * (D_V / 2);
+
+    int row_idx = warp_row_base + local_row; // row of the warp + the local row of the lane
+    int q_idx = blockIdx.x * B_r + row_idx; // global row idx of Q
+
+    
+    // ensures that no extra threads are active if N / B_r isn't a whole number
+    // allows for variety of dimensions
+    bool active = q_idx < N;
+
+    // ensure dims are correct 
+    assert (blockDim.x / 32 == B_r / 16);
+    // TODO(10e): P @ V takes 16 keys per mma (k16) and O tiles are 8 wide - static_assert B_c % 16 == 0 and D_V % 8 == 0
+
+    // highest query row idx within block
+    int highest_qidx = blockIdx.x * B_r + B_r - 1;
+
+    // block and head dims correspond to y, z
+    const int h = blockIdx.y;
+    const int b = blockIdx.z;
+
+    // pointer offsets to locate correct batch and head within Q, K, V, O
+    const size_t qk_off = ((size_t) b * (N * H * D_K)) + h * D_K;
+    const size_t vo_off = ((size_t) b * (N * H * D_V)) + h * D_V;
+
+    // size of each (H, D) slice within N
+    const int stride_n_qk = H * D_K;
+    const int stride_n_vo = H * D_V;
+
+    // shift pointers
+    Q += qk_off;
+    K += qk_off;
+    V += vo_off;
+    O += vo_off;
+
+    // S comes from the tensor cores - each thread owns half of the cols of O
+    const int tm = 1;
+    const int tn_s = B_c;
+    const int tn_o = D_V / 2; // each thread computes the final dp of D_V / 2 elements in O_acc
+
+    // matmul accumulator for O (S is now in smem)
+    // TODO(10e): O_acc becomes D_V / 8 accumulator tiles of 4 floats each (C layout) - rows g, g + 8
+    float O_acc[tm * tn_o] = {0.0f}; // each thread 
+
+    // running max and sum per row - each pair of threads owns one row
+    // TODO(10d): two rows per lane now (g and g + 8) -> two m and two ell
+    float m = -CUDART_INF_F;
+    float ell = 0.0f;
+
+    // scale val for attention
+    // putting into log2 space to enable exp2f - better perf on GPUs
+    // expf does the conversion per call, change once here to mitigate that 
+    float scale = rsqrtf((float)D_K) * 1.4426950408889634f; 
+
+    // smem tiles
+    // aligned - Q frags are read as 32 bit words
+    __align__(16) __shared__ __half Qs[B_r * D_K];
+    // two arrays for double buffering
+    // align to 16 bytes - casting later
+    __align__(16) __shared__ __half Ks[2][B_c * D_K];
+    __align__(16) __shared__ __half Vs[2][B_c * D_V];
+
+    // TODO(10d): delete S_smem - S stays in the s regs (this is the round trip that cost 61% bank conflicts)
+    __shared__ float S_smem[B_r * B_c];
+
+    // S accumulators - B_c / 8 tiles of 16 x 8
+    // 16 x 8 = 128 elements per warp - 128 / 32 = 4 elements per lane
+    float S_acc[B_c / 8][4] = {0.0f};
+
+    // Q and K frags are loaded inside the j / kk loops
+    // TODO(10c): Q frags move here as q[D_K / 16][4], loaded once
+
+    // load Q into sram - threads stride through the tile (idx += blockDim.x)
+    // loads are now indexed by block-local threads
+    for (int idx = threadIdx.x; idx < B_r * D_K; idx += blockDim.x) {
+        // multi block indexing
+        int row = idx / D_K;
+        int col = idx % D_K;
+
+        // global row = curr block * block row size + row of loop
+        int g_row = blockIdx.x * B_r + row;
+
+        Qs[idx] = (g_row < N) ? __float2half(Q[g_row * stride_n_qk + col]) : __float2half(0.0f);
+    }
+
+    __syncthreads();  
+
+    // TODO(10c): load the Q fragments from Qs here, once, before the K/V loop - Q never changes
+    // TODO(fa2): Q load is still synchronous (plain loads + __float2half) - could go through cp.async like K/V
+
+    // prologue - async loads of the first tiles of K, V
+    // async loads require 4, 8, or 16 bytes - using 16 here
+    // iterating 8 - 8 * 2 = 16 bytes
+    for (int idx = threadIdx.x; idx < B_c * (D_K / 8); idx += blockDim.x) {
+        // % D_K / 8 gives you the chunk, * 8 is starting column
+        // D_K / 8 chunks per row, 8 elements per chunk
+        int col = idx % (D_K / 8) * 8;
+
+        // (D_K / 8 chunks per row - width)
+        int row = idx / (D_K / 8);
+
+        // global row = local row for first tile (iter = 0)
+        int g_row = row;
+
+        // padding for uneven dims and async loads
+        // stride_n_qk * g_row is only 16 byte aligned if D_K * H * 2 is a multiple of 16
+        if (g_row < N) {
+            __pipeline_memcpy_async(reinterpret_cast<float4*>(&Ks[0][row * D_K + col]),
+                reinterpret_cast<const float4*>(&K[g_row * stride_n_qk + col]), sizeof(float4));
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                Ks[0][row * D_K + col + i] = __float2half(0.0f);
+            }
+        }
+    }
+
+    // idx indexes a 16 byte (8 element chunk), D_V / 8 chunks
+    for (int idx = threadIdx.x; idx < B_c * (D_V / 8); idx += blockDim.x) {
+        // % D_V / 8 gives you the chunk, * 8 is starting column
+        // D_V / 8 chunks per row, 8 elements per chunk
+        int col = idx % (D_V / 8) * 8;
+
+        // (D_V / 8 chunks per row - width)
+        int row = idx / (D_V / 8);
+
+        // global row = local row for first tile (iter = 0)
+        int g_row = row;
+
+        // padding for uneven dims and async loads
+        // float4 - 16 bytes
+        if (g_row < N) {
+            __pipeline_memcpy_async(reinterpret_cast<float4*>(&Vs[0][row * D_V + col]),
+                reinterpret_cast<const float4*>(&V[g_row * stride_n_vo + col]), sizeof(float4));
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                Vs[0][row * D_V + col + i] = __float2half(0.0f);
+            }
+        }
+    }
+
+    __pipeline_commit();
+
+    // tile amount
+    int T_c = CEIL_DIV(N, B_c); 
+
+    for (int iter = 0; iter < T_c; ++iter) {
+        // zero the s accumulators - new 16 x B_c calculation each tile
+        #pragma unroll
+        for (int j = 0; j < B_c / 8; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                S_acc[j][e] = 0.0f;
+            }
+        }
+
+        // load K and V into sram - per thread
+        // coalesced - each consecutive thread accesses adjacent elements per iter
+        // double buffering - must ensure next batch is within tile amount
+        // TODO(fa2): known issue - prefetches tile iter + 1 before checking if it gets skipped, so every block
+        //            loads every tile (2x the cp.async bytes) - stop the loop at the last non-skipped tile
+        if (iter + 1 < T_c) {
+            for (int idx = threadIdx.x; idx < B_c * (D_K / 8); idx += blockDim.x) {
+                int col = idx % (D_K / 8) * 8;
+                int row = idx / (D_K / 8);
+
+                // global row
+                int g_row = (iter + 1) * B_c + row;
+
+                // padding to allow various dim sizes
+                // double buffering - 16 bytes, cast to float4
+                if (g_row < N) {
+                    __pipeline_memcpy_async(reinterpret_cast<float4*>(&Ks[(iter + 1) % 2][row * D_K + col]),
+                        reinterpret_cast<const float4*>(&K[g_row * stride_n_qk + col]), sizeof(float4));
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        Ks[(iter + 1) % 2][row * D_K + col + i] = __float2half(0.0f);
+                    }   
+                }
+            }
+
+            for (int idx = threadIdx.x; idx < B_c * (D_V / 8); idx += blockDim.x) {
+                int col = idx % (D_V / 8) * 8;
+                int row = idx / (D_V / 8);
+
+                // global row
+                int g_row = (iter + 1) * B_c + row;
+
+                // padding to allow various dim sizes
+                // raw 16 byte copy - inputs are already fp16
+                if (g_row < N) {
+                    __pipeline_memcpy_async(reinterpret_cast<float4*>(&Vs[(iter + 1) % 2][row * D_V + col]),
+                        reinterpret_cast<const float4*>(&V[g_row * stride_n_vo + col]), sizeof(float4));
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        Vs[(iter + 1) % 2][row * D_V + col + i] = __float2half(0.0f);
+                    }
+                }
+            }
+
+            __pipeline_commit();
+
+            // two commits - only want the oldest one
+            __pipeline_wait_prior(1);
+        }
+
+        else {
+            // no prefetch - only 1 commit left
+            __pipeline_wait_prior(0);
+        }
+
+        __syncthreads();
+
+        // tile skipping - entire tile is masked if the highest query index is less than the lowest key index
+        int lowest_kidx = B_c * iter;
+        bool skip = causal && lowest_kidx > highest_qidx; // only skip if kernel is actually using causal masking and condition is met
+
+        // this is safe because threads won't diverge as this is a block-level check
+        // need to check skip condition before prefetched loads (will optimize soon) - no point in loading if vals get skipped
+        if (skip) continue;
+
+
+        // First matmul: S matrix calculation - Q @ K.T on mma.sync
+        // j - which 8 key piece of S, kk - which 16 wide chunk of d
+        #pragma unroll
+        for (int j = 0; j < B_c / 8; ++j) {
+            #pragma unroll
+            for (int kk = 0; kk < D_K / 16; ++kk) {
+                // matmul: 16 x 16 * 16 x 8 = 16 x 8
+
+                // Q frags (A operand)
+                // warp_row_base + g (row), 16 * kk (starting col - chunk of d), 2 * t (adjacent col pair), row stride D_K
+                uint32_t a[4];
+                a[0] = *(const uint32_t*)&Qs[(warp_row_base + g) * D_K + 16 * kk + 2 * t + 0];  // Q[g][2t..2t+1]
+                a[1] = *(const uint32_t*)&Qs[(warp_row_base + 8 + g) * D_K + 16 * kk + 2 * t + 0];  // Q[8+g][2t..2t+1]
+                a[2] = *(const uint32_t*)&Qs[(warp_row_base + g) * D_K + 16 * kk + 2 * t + 8];  // Q[g][2t+8..2t+9]
+                a[3] = *(const uint32_t*)&Qs[(warp_row_base + 8 + g) * D_K + 16 * kk + 2 * t + 8];  // Q[8+g][2t+8..2t+9]
+
+                // K frags (B operand) - a row of K is a col of K^T, so the d pair is adjacent
+                // 8 * j + g (key), 16 * kk (starting col), 2 * t (adjacent col pair of K, one row apart in K^T), row stride D_K
+                // double buffering: iter % 2
+                uint32_t b0 = *(const uint32_t*)&Ks[iter % 2][(8 * j + g) * D_K + 16 * kk + 2 * t + 0];  // K[key g][2t..2t+1]
+                uint32_t b1 = *(const uint32_t*)&Ks[iter % 2][(8 * j + g) * D_K + 16 * kk + 2 * t + 8];  // K[key g][2t+8..2t+9]
+
+                // accumulates chunk kk into piece j
+                mma_16816(S_acc[j], a, b0, b1);
+            }
+        }
+
+        // write S_acc to S_smem for the scalar softmax / P @ V below
+        #pragma unroll
+        for (int j = 0; j < B_c / 8; ++j) {
+            // C layout - [0], [1] on row g, [2], [3] on row g + 8, cols 8 * j + 2 * t and + 1
+            S_smem[(warp_row_base + g) * B_c + 8 * j + 2 * t + 0] = S_acc[j][0];
+            S_smem[(warp_row_base + g) * B_c + 8 * j + 2 * t + 1] = S_acc[j][1];
+            S_smem[(warp_row_base + g + 8) * B_c + 8 * j + 2 * t + 0] = S_acc[j][2];
+            S_smem[(warp_row_base + g + 8) * B_c + 8 * j + 2 * t + 1] = S_acc[j][3];
+        }
+
+        __syncwarp();
+
+        // masking
+        // TODO(10d): mask on the s regs by index - row and key index both come from (g, t, j, e)
+        for (int col = col_start; col < col_start + (B_c / 2); ++col) {
+            int k_idx = iter * B_c + col;
+
+            if (k_idx >= N || (causal && k_idx > q_idx)) {
+                S_smem[row_idx * B_c + col] = -CUDART_INF_F;
+            } else {
+                S_smem[row_idx * B_c + col] *= scale;
+            }
+        }
+
+        __syncwarp(__activemask());
+        
+        float m_j = -CUDART_INF_F;
+
+        // find rowmax of tile
+        // TODO(10d): local max over the lane's own s values, then 2 quad shuffles (xor 1, xor 2) - per row (g and g + 8)
+        // can now use B_c since padding is implemented - extra cols won't have an impact
+        // S is now in SMEM
+        #pragma unroll
+        for (int i = 0; i < B_c; ++i) {
+            m_j = fmaxf(m_j, S_smem[row_idx * B_c + i]);
+        }
+
+        // corrections
+        float m_new = fmaxf(m, m_j);
+        // masking
+        bool masked_out = (m_new == -CUDART_INF_F);
+
+        // only runs if some part of row isn't masked - doesn't need to run if row section is completely masked
+        // TODO(10e): mma.sync can't sit behind a lane dependent branch - guard the arithmetic (safe exponent base)
+        //            instead of skipping the block, per row
+        if (!masked_out) {
+            float corr = exp2f(m - m_new);
+            ell = corr * ell;
+            
+            // O_acc is only D_V / 2 wide now
+            for (int v = 0; v < D_V / 2; ++v) {
+                // per element correction of O
+                O_acc[v] *= corr;
+            }
+        
+
+            // Second matmul: compute O - only calc P per element, no need for storage
+            // TODO(10e): P @ V on mma.sync
+            //   P - exp2 the s regs, pack pairs to half2 - two adjacent s tiles = one A frag (C layout == A layout)
+            //   V - B operand, k = key so the pair is two rows apart - gather with two 16 bit loads + pack for now
+            //   ell - each lane keeps a partial sum over its own cols, reduce across the quad once in the epilogue
+            // TODO(stage 11): ldmatrix(.trans) for the K / V fragment loads
+            // TODO(stage 12): swizzle Ks / Vs - the K frag loads are 8-way bank conflicts with 128 B rows
+            // can now use B_c since padding is implemented - extra cols won't have an impact
+            // warp partitioning: each thread uses every key col, writes half of its row of O
+            #pragma unroll
+            for (int col = 0; col < B_c; ++col) {
+                float P = exp2f(S_smem[row_idx * B_c + col] - m_new);
+
+                // rowsum of exponentials
+                ell += P;
+
+                for (int v = 0; v < D_V / 2; ++v) {
+                    // col * D_V gets row, row_half * D_V / 2 gets starting half, v gets correct col within that half
+                    // double buffering: needs iter % 2 index
+                    O_acc[v] += P * __half2float(Vs[iter % 2][col * D_V + v_start + v]);
+                }
+            }
+        }
+
+        // correct max
+        m = m_new;
+
+        __syncthreads();
+    }
+
+    __syncthreads();
+     
+    // TODO(10e): epilogue - reduce ell across the quad (xor 1, 2), divide, write rows g and g + 8 from the O tiles
+    if (active) {
+        // normalization and write - per thread
+        for (int i = 0; i < D_V / 2; ++i) {
+            O_acc[i] = O_acc[i] / ell;
+            // q_idx * stride_n_vo gets row, row_half * D_V / 2 gets starting half, i gets correct col within that half
+            O[q_idx * stride_n_vo + v_start + i] = O_acc[i];
+        }
+    }
+}
