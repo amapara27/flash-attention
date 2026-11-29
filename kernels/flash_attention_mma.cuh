@@ -13,7 +13,7 @@
 
 // stage 10 - QK^T on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
 // S still goes through S_smem for the scalar softmax and P @ V
-// TODO(10c-e) - remaining steps, TODO(fa2) - later fixes
+// TODO(10d-e) - remaining steps, TODO(fa2) - later fixes
 
 // mma wrapper - d = a * b + d, accumulates in place ("+f" = read and write)
 // a, b are packed half2 regs ("r"), d is fp32 ("f")
@@ -117,9 +117,10 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     // S accumulators - B_c / 8 tiles of 16 x 8
     // 16 x 8 = 128 elements per warp - 128 / 32 = 4 elements per lane
     float S_acc[B_c / 8][4] = {0.0f};
-
-    // Q and K frags are loaded inside the j / kk loops
-    // TODO(10c): Q frags move here as q[D_K / 16][4], loaded once
+    
+    // Q fragments - D_K / 16 tiles of 16 x 16
+    // 16 x 16 = 256 elements per warp - 256 / 32 = 8 halves per lane = 4 registers (half2)
+    uint32_t Q_frag[D_K / 16][4];
 
     // load Q into sram - threads stride through the tile (idx += blockDim.x)
     // loads are now indexed by block-local threads
@@ -136,8 +137,17 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
     __syncthreads();  
 
-    // TODO(10c): load the Q fragments from Qs here, once, before the K/V loop - Q never changes
     // TODO(fa2): Q load is still synchronous (plain loads + __float2half) - could go through cp.async like K/V
+
+    // load Q fragments - once, before the K/V loop - Q never changes
+    // warp_row_base + g (row), 16 * kk (starting col - chunk of d), 2 * t (adjacent col pair), row stride D_K
+    #pragma unroll
+    for(int kk = 0; kk < D_K / 16; ++kk) {
+        Q_frag[kk][0] = *(const uint32_t*)&Qs[(warp_row_base + g) * D_K + 16 * kk + 2 * t + 0];  // Q[g][2t..2t+1]
+        Q_frag[kk][1] = *(const uint32_t*)&Qs[(warp_row_base + 8 + g) * D_K + 16 * kk + 2 * t + 0];  // Q[8+g][2t..2t+1]
+        Q_frag[kk][2] = *(const uint32_t*)&Qs[(warp_row_base + g) * D_K + 16 * kk + 2 * t + 8];  // Q[g][2t+8..2t+9]
+        Q_frag[kk][3] = *(const uint32_t*)&Qs[(warp_row_base + 8 + g) * D_K + 16 * kk + 2 * t + 8];  // Q[8+g][2t+8..2t+9]
+    }
 
     // prologue - async loads of the first tiles of K, V
     // async loads require 4, 8, or 16 bytes - using 16 here
@@ -282,14 +292,6 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             for (int kk = 0; kk < D_K / 16; ++kk) {
                 // matmul: 16 x 16 * 16 x 8 = 16 x 8
 
-                // Q frags (A operand)
-                // warp_row_base + g (row), 16 * kk (starting col - chunk of d), 2 * t (adjacent col pair), row stride D_K
-                uint32_t a[4];
-                a[0] = *(const uint32_t*)&Qs[(warp_row_base + g) * D_K + 16 * kk + 2 * t + 0];  // Q[g][2t..2t+1]
-                a[1] = *(const uint32_t*)&Qs[(warp_row_base + 8 + g) * D_K + 16 * kk + 2 * t + 0];  // Q[8+g][2t..2t+1]
-                a[2] = *(const uint32_t*)&Qs[(warp_row_base + g) * D_K + 16 * kk + 2 * t + 8];  // Q[g][2t+8..2t+9]
-                a[3] = *(const uint32_t*)&Qs[(warp_row_base + 8 + g) * D_K + 16 * kk + 2 * t + 8];  // Q[8+g][2t+8..2t+9]
-
                 // K frags (B operand) - a row of K is a col of K^T, so the d pair is adjacent
                 // 8 * j + g (key), 16 * kk (starting col), 2 * t (adjacent col pair of K, one row apart in K^T), row stride D_K
                 // double buffering: iter % 2
@@ -297,7 +299,7 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
                 uint32_t b1 = *(const uint32_t*)&Ks[iter % 2][(8 * j + g) * D_K + 16 * kk + 2 * t + 8];  // K[key g][2t+8..2t+9]
 
                 // accumulates chunk kk into piece j
-                mma_16816(S_acc[j], a, b0, b1);
+                mma_16816(S_acc[j], Q_frag[kk], b0, b1);
             }
         }
 
