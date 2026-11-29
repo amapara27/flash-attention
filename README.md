@@ -74,13 +74,13 @@ the end.
 The target design (stage 10) with the memory level each piece lives in:
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "14px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 34, "padding": 10}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "DejaVu Sans, Verdana, Segoe UI, sans-serif", "fontSize": "14px", "lineColor": "#94a3b8", "primaryTextColor": "#334155", "textColor": "#334155", "edgeLabelBackground": "#e2e8f0", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 26, "rankSpacing": 38, "padding": 12}}}%%
 flowchart TB
   IN[("<b>Q, K, V</b><br/>global memory")]
-  SM1["<b>Qs, Ks, Vs</b><br/>shared memory"]
-  subgraph CHIP["Registers + tensor cores · per warp"]
+  SM1("<b>Qs, Ks, Vs</b><br/>shared memory")
+  subgraph CHIP["registers + tensor cores · per warp"]
     direction LR
-    M1(["<b>mma.sync</b><br/>S = Q·Kᵀ"]) --> SM["<b>softmax</b><br/>m, ℓ"] --> M2(["<b>mma.sync</b><br/>O += P·V"])
+    M1(["<b>mma.sync</b><br/>S = Q·Kᵀ"]) --> SM("<b>softmax</b><br/>m, ℓ") --> M2(["<b>mma.sync</b><br/>O += P·V"])
   end
   OUT[("<b>O</b><br/>global memory")]
 
@@ -88,15 +88,15 @@ flowchart TB
   SM1 -->|"fragments"| CHIP
   CHIP -->|"÷ ℓ, once"| OUT
 
-  classDef hbm fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
-  classDef smem fill:#ccfbf1,stroke:#0f766e,stroke-width:1.5px,color:#042f2e
-  classDef reg fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#2e1065
-  classDef tc fill:#ffedd5,stroke:#c2410c,stroke-width:1.5px,color:#431407
+  classDef hbm fill:#475569,stroke:#475569,color:#ffffff
+  classDef smem fill:#0f766e,stroke:#0f766e,color:#ffffff,rx:10,ry:10
+  classDef reg fill:#6a4ce2,stroke:#6a4ce2,color:#ffffff,rx:10,ry:10
+  classDef tc fill:#c2410c,stroke:#c2410c,color:#ffffff
   class IN,OUT hbm
   class SM1 smem
   class SM reg
   class M1,M2 tc
-  style CHIP fill:#f5f3ff,stroke:#c4b5fd
+  style CHIP fill:transparent,stroke:#a78bfa,stroke-width:1.5px,stroke-dasharray:6 4,rx:10,ry:10
 ```
 
 Q and O cross the chip boundary once per block, K and V once per tile, and S and P never leave the chip.
@@ -112,41 +112,39 @@ No kernel was written before a reference existed, and no optimisation was kept b
 profiled:
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "14px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 34, "padding": 10}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "DejaVu Sans, Verdana, Segoe UI, sans-serif", "fontSize": "14px", "lineColor": "#94a3b8", "primaryTextColor": "#334155", "textColor": "#334155", "edgeLabelBackground": "#e2e8f0", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 26, "rankSpacing": 38, "padding": 12}}}%%
 flowchart TB
-  subgraph PY["1 · Ground truth · PyTorch"]
+  subgraph PY["1 · ground truth · PyTorch"]
     direction LR
-    A["<b>attention.py</b><br/>softmax(QKᵀ)·V"] -->|"must match SDPA"| B["<b>flash_attention.py</b><br/>tiled online softmax"]
-    B --> C["<b>dump_trace.py</b><br/>fixtures + per-tile traces"]
+    A("<b>attention.py</b><br/>softmax(QKᵀ)·V, checked vs SDPA") --> B("<b>flash_attention.py</b><br/>tiled online softmax")
+    B --> C("<b>dump_trace.py</b><br/>fixtures + per-tile traces")
   end
 
-  subgraph CHECK["2 · Correctness"]
+  subgraph CHECK["2 · correctness"]
     direction LR
-    D["<b>make_refs.cu</b><br/>fp64 CPU reference"] --> E{"<b>run_gate.py</b><br/>every stage × tile"}
-    E -.->|"FAIL"| X["<b>diff the traces</b><br/>find the bad tile"]
+    D("<b>make_refs.cu</b><br/>fp64 CPU reference") --> E(["<b>run_gate.py</b><br/>every stage × tile"])
+    E -.->|"FAIL"| X("<b>diff the traces</b><br/>find the bad tile")
   end
 
-  subgraph MEASURE["3 · Measurement"]
+  subgraph MEASURE["3 · measurement"]
     direction LR
-    F["<b>run_ncu.py</b><br/>69 metrics · median of 5"] --> G["<b>summarize.py</b><br/>summary.csv"] --> H["<b>make_charts.py</b><br/>charts/"]
+    F("<b>run_ncu.py</b><br/>69 metrics · median of 5") --> G("<b>summarize.py</b><br/>summary.csv") --> H("<b>make_charts.py</b><br/>charts/")
   end
 
-  PY -->|"inputs + traces"| CHECK
+  PY --> CHECK
   CHECK -->|"PASS"| MEASURE
 
-  classDef py fill:#dbeafe,stroke:#1d4ed8,stroke-width:1.5px,color:#172554
-  classDef chk fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#052e16
-  classDef gate fill:#bbf7d0,stroke:#15803d,stroke-width:2px,color:#052e16
-  classDef mes fill:#ffedd5,stroke:#c2410c,stroke-width:1.5px,color:#431407
+  classDef py fill:#2563eb,stroke:#2563eb,color:#ffffff,rx:10,ry:10
+  classDef chk fill:#15803d,stroke:#15803d,color:#ffffff,rx:10,ry:10
+  classDef fail fill:transparent,stroke:#dc2626,stroke-width:1.5px,stroke-dasharray:5 4,color:#dc2626,rx:10,ry:10
+  classDef mes fill:#c2410c,stroke:#c2410c,color:#ffffff,rx:10,ry:10
   class A,B,C py
-  class D chk
-  class E gate
-  classDef fail fill:#fee2e2,stroke:#b91c1c,stroke-width:1.5px,stroke-dasharray:5 4,color:#450a0a
+  class D,E chk
   class X fail
   class F,G,H mes
-  style PY fill:#eff6ff,stroke:#93c5fd
-  style CHECK fill:#f0fdf4,stroke:#86efac
-  style MEASURE fill:#fff7ed,stroke:#fdba74
+  style PY fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
+  style CHECK fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
+  style MEASURE fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
 ```
 
 1. **Reference first.** The PyTorch tiled reference is verified against a manual attention *and* PyTorch SDPA before
@@ -163,41 +161,41 @@ flowchart TB
 Each stage fixed what the previous profile pointed at, and several problems were only fixed stages later:
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "14px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 24, "rankSpacing": 34, "padding": 10}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "DejaVu Sans, Verdana, Segoe UI, sans-serif", "fontSize": "14px", "lineColor": "#94a3b8", "primaryTextColor": "#334155", "textColor": "#334155", "edgeLabelBackground": "#e2e8f0", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "nodeSpacing": 26, "rankSpacing": 38, "padding": 12}}}%%
 flowchart TB
-  subgraph E1["Correct first · 1 head"]
+  subgraph E1["correct first · 1 head"]
     direction LR
-    S1["<b>1 · Tiled</b><br/>3.42 ms · non-causal"] -->|"+ causal"| S2["<b>2 · Causal mask</b><br/>8.82 ms · 0.39×"]
-    S2 -->|"skip tiles"| S3["<b>3 · Tile skipping</b><br/>7.39 ms · 1.19×"]
-    S3 -->|"+ heads"| S4["<b>4 · Multi-head</b><br/>18.20 ms on 4 heads"]
+    S1("<b>1 · Tiled</b><br/>3.42 ms · non-causal") --> S2("<b>2 · Causal mask</b><br/>8.82 ms · 0.39×")
+    S2 --> S3("<b>3 · Tile skipping</b><br/>7.39 ms · 1.19×")
+    S3 --> S4("<b>4 · Multi-head</b><br/>18.20 ms on 4 heads")
   end
 
-  subgraph E2["Memory access · 4 heads"]
+  subgraph E2["memory access · 4 heads"]
     direction LR
-    S5["<b>5 · S in registers</b><br/>4.55 ms · 4.00×<br/><i>also undoes stage 2</i>"] -->|"2 threads / row"| S6["<b>6 · Warp partitioning</b><br/>5.26 ms · 0.86×"]
-    S6 -->|"fp16"| S7["<b>7 · fp16 storage</b><br/>3.80 ms · 1.38×"]
+    S5("<b>5 · S in registers</b><br/>4.55 ms · 4.00×<br/><i>also undoes stage 2</i>") --> S6("<b>6 · Warp partitioning</b><br/>5.26 ms · 0.86×")
+    S6 --> S7("<b>7 · fp16 storage</b><br/>3.80 ms · 1.38×")
   end
 
-  subgraph E3["Latency and tensor cores · 4 heads"]
+  subgraph E3["latency and tensor cores · 4 heads"]
     direction LR
-    S8["<b>8 · Double buffering</b><br/>2.74 ms · 1.39×"] -->|"WMMA"| S9["<b>9 · WMMA QKᵀ</b><br/>2.66 ms · 1.03×"]
-    S9 -->|"mma.sync"| S10["<b>10 · mma.sync</b><br/>in progress"]
+    S8("<b>8 · Double buffering</b><br/>2.74 ms · 1.39×") --> S9("<b>9 · WMMA QKᵀ</b><br/>2.66 ms · 1.03×")
+    S9 --> S10("<b>10 · mma.sync</b><br/>in progress")
   end
 
-  E1 -->|"unroll the loops"| E2
-  E2 -->|"cp.async"| E3
+  E1 --> E2
+  E2 --> E3
 
-  classDef base fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
-  classDef faster fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#052e16
-  classDef slower fill:#fee2e2,stroke:#b91c1c,stroke-width:1.5px,color:#450a0a
-  classDef wip fill:#f8fafc,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 4,color:#0f172a
+  classDef base fill:#64748b,stroke:#64748b,color:#ffffff,rx:10,ry:10
+  classDef faster fill:#15803d,stroke:#15803d,color:#ffffff,rx:10,ry:10
+  classDef slower fill:#dc2626,stroke:#dc2626,color:#ffffff,rx:10,ry:10
+  classDef wip fill:transparent,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 4,color:#64748b,rx:10,ry:10
   class S1,S4 base
   class S3,S5,S7,S8,S9 faster
   class S2,S6 slower
   class S10 wip
-  style E1 fill:#f8fafc,stroke:#cbd5e1
-  style E2 fill:#f8fafc,stroke:#cbd5e1
-  style E3 fill:#f8fafc,stroke:#cbd5e1
+  style E1 fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
+  style E2 fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
+  style E3 fill:transparent,stroke:#94a3b8,stroke-dasharray:6 4,rx:10,ry:10
 ```
 
 Best tile per stage: 1 head through stage 3, 4 heads from stage 4; × is the speedup over the stage before. Green got
