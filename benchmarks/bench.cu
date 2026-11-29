@@ -1,5 +1,5 @@
 // Unified benchmark harness - one binary per stage.
-//   build: nvcc -O3 -arch=sm_86 -lineinfo -DSTAGE=<n> bench.cu -o bin/bench_s<n>.exe   (STAGE 91 = 09b)
+//   build: nvcc -O3 -arch=sm_86 -lineinfo -DSTAGE=<n> bench.cu -o bin/bench_s<n>.exe
 //   run:   bench_sNN --fixture <dir> --causal 0|1 --br <B_r> --bc <B_c> --mode check|profile|time
 //
 // modes
@@ -56,9 +56,10 @@
 #elif STAGE == 9
   #include "stages/09_wmma_qk/kernel.cuh"
   #define STAGE_NAME "09_wmma_qk"
-#elif STAGE == 91
-  #include "stages/09b_wmma_qk_fixed/kernel.cuh"
-  #define STAGE_NAME "09b_wmma_qk_fixed"
+#elif STAGE == 10
+  // work in progress - built from the live kernel, not an extracted commit
+  #include "../kernels/flash_attention_mma.cuh"
+  #define STAGE_NAME "10_mma"
 #else
   #error "unknown STAGE"
 #endif
@@ -80,7 +81,6 @@ constexpr int smem_bytes() {
 template <int BR, int BC, int DK, int DV>
 constexpr bool valid_config() {
     if (smem_bytes<BR, BC, DK, DV>() > 48 * 1024) return false;
-    if (STAGE == 9 && BC != 32) return false;   // committed wmma kernel zeroes s_frag[0..1] only
     return true;
 }
 
@@ -98,6 +98,8 @@ void run_kernel(T_in *Q, T_in *K, T_in *V, float *O, int B, int N) {
     flash_attention<H, BR, BC, DK, DV, CAUSAL><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
 #elif STAGE == 8
     flash_attention<H, BR, BC, DK, DV, CAUSAL, __half><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
+#elif STAGE == 10
+    flash_attention_mma<H, BR, BC, DK, DV, CAUSAL, __half><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
 #else
     flash_attention_wmma<H, BR, BC, DK, DV, CAUSAL, __half><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
 #endif

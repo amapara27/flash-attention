@@ -6,7 +6,7 @@ Data: `results/summary.csv` (one row per stage × workload × tile, median of ea
 
 ## Method
 - **Correctness first:** 234 checks against fp64 CPU references; fp16 stages are compared with a reference computed from the *same*
-  fp16-rounded inputs (tol 1e-4). Re-run after profiling with identical results. The only failures are committed stage 9 (race).
+  fp16-rounded inputs (tol 1e-4). Re-run after profiling with identical results. The committed stage 9 kernel (`5959273`) had a race; only the fixed `9f657c5` is benchmarked.
 - **ncu time:** clocks locked to base, caches flushed, median of 5 launches. This is the primary number because it's deterministic.
 - **wall time:** cudaEvent at boost clocks, median of 50 (typically 1.3× faster than ncu).
 - **TFLOPS:** useful FLOPs, `4·N²·d·H`, halved for causal. For reference, the RTX 3060 Ti's rated FP32 peak is about 16 TFLOPS.
@@ -24,7 +24,7 @@ Data: `results/summary.csv` (one row per stage × workload × tile, median of ea
 | 6 | warp partitioning | 64×16 · 2.70 · 2.11 | 128×32 · 5.26 · 3.99 · 2.19 |
 | 7 | fp16 storage | 128×32 · 2.16 · 1.37 | 64×16 · 3.80 · 2.86 · 3.00 |
 | 8 | cp.async double buffer | 32×16 · 1.02 · 0.77 | 64×16 · 2.74 · 2.12 · 4.04 |
-| 9b | WMMA QKᵀ (fixed) | 32×16 · 0.82 · 0.58 | 32×16 · 2.66 · 1.88 · 4.56 |
+| 9 | WMMA QKᵀ | 32×16 · 0.82 · 0.58 | 32×16 · 2.66 · 1.88 · 4.56 |
 
 **End to end (causal):** A 8.82 → 0.82 ms (**10.7×**) · B 18.20 → 2.66 ms (**6.8×**), 4.6 TFLOPS at boost clocks.
 
@@ -43,7 +43,7 @@ Data: `results/summary.csv` (one row per stage × workload × tile, median of ea
    issue-slot use rises from 33% to 72%.
 7. **Double buffering works as designed (stage 8).** Long-scoreboard stalls fall 96% and issue-slot use reaches 81%. Counters also confirm it
    loads every K/V tile, including skipped ones (exactly 2× the bytes).
-8. **Tensor cores bought 3% (stage 9b).** QKᵀ uses 3.6% of the tensor pipe. Scalar P·V plus the S round trip through
+8. **Tensor cores bought 3% (stage 9).** QKᵀ uses 3.6% of the tensor pipe. Scalar P·V plus the S round trip through
    shared memory (61% conflicts) dominate. The committed stage-9 kernel had a race and produced wrong output whenever
    a block had more than one warp.
 9. **The best tile shrinks as the kernel improves:** 128×32 in early stages, 32×16 or 64×16 at the end. Once per-tile work is cheap,
@@ -185,7 +185,7 @@ after `store_matrix_sync`. The fixed kernel passes 20/20 configs, 10 out of 10 r
 
 **Result (fixed):** 2.66 ms on 4 heads (**1.03×** vs stage 8), 0.82 ms on 1 head (1.24×).
 
-| 4 heads, 32×16 | stage 8 | 9b |
+| 4 heads, 32×16 | stage 8 | 9 |
 |---|---|---|
 | FFMA executed | 4.34 G | **2.17 G** |
 | Tensor-pipe use | 0% | **3.6%** |
@@ -222,8 +222,7 @@ ncu ms per B_r × B_c. FAIL = wrong output (not profiled); — = not run (over 4
 | 6 | 7.13 | 7.91 | 11.43 | 4.04 | 4.19 | 4.69 | **2.70** | 2.75 | 2.73 | 2.91 | 2.81 | — |
 | 7 | 7.03 | 7.35 | 8.14 | 4.05 | 4.17 | 5.37 | 2.61 | 2.54 | 3.76 | 2.30 | **2.15** | 3.07 |
 | 8 | 1.18 | 1.85 | 5.50 | **1.02** | 1.23 | 3.30 | 1.05 | 1.26 | 2.27 | 1.37 | 1.33 | 2.37 |
-| 9 | — | 1.34 | — | — | **0.94** | — | — | FAIL | — | — | FAIL | — |
-| 9b | 0.93 | 1.36 | 2.39 | **0.82** | 0.95 | 1.71 | 0.94 | 1.07 | — | 1.28 | 1.45 | — |
+| 9 | 0.93 | 1.36 | 2.39 | **0.82** | 0.95 | 1.71 | 0.94 | 1.07 | — | 1.28 | 1.45 | — |
 
 **B** (4 heads, causal)
 
@@ -234,8 +233,7 @@ ncu ms per B_r × B_c. FAIL = wrong output (not profiled); — = not run (over 4
 | 6 | 13.30 | 20.38 | 36.54 | 6.95 | 7.76 | 12.83 | 5.76 | 5.65 | 5.77 | 5.60 | **5.26** | — |
 | 7 | 9.43 | 12.51 | 20.44 | 4.75 | 6.14 | 9.65 | **3.80** | 4.40 | 5.64 | 4.08 | 4.03 | 6.45 |
 | 8 | 3.43 | 4.77 | 17.95 | 3.11 | 3.28 | 9.34 | **2.73** | 2.97 | 5.37 | 3.52 | 2.93 | 5.53 |
-| 9 | — | **4.25** | — | — | FAIL | — | — | FAIL | — | — | FAIL | — |
-| 9b | 3.06 | 4.38 | 7.95 | **2.66** | 3.12 | 4.67 | 2.73 | 3.19 | — | 3.18 | 3.80 | — |
+| 9 | 3.06 | 4.38 | 7.95 | **2.66** | 3.12 | 4.67 | 2.73 | 3.19 | — | 3.18 | 3.80 | — |
 
 ---
 

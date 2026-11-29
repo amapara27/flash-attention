@@ -42,7 +42,7 @@ STAGES = [   # (summary.csv stage, label)
     ("06_warp_partitioning", "6 · Warp partitioning"),
     ("07_fp16_smem", "7 · fp16 storage"),
     ("08_double_buffering", "8 · Double buffering"),
-    ("09b_wmma_qk_fixed", "9 · Tensor cores (WMMA)"),
+    ("09_wmma_qk", "9 · Tensor cores (WMMA)"),
 ]
 FOOT = "RTX 3060 Ti · N = 4096, d = 64 · Nsight Compute duration, clocks locked to base · stage 9 = WMMA with the race fixed"
 
@@ -140,7 +140,7 @@ def save(fig, name, theme):
 def progression(rows, theme):
     t = THEMES[theme]
     fig = figure(t, 13, 6.6)
-    a_end, b_end = best(rows, "09b_wmma_qk_fixed", "A"), best(rows, "09b_wmma_qk_fixed", "B")
+    a_end, b_end = best(rows, "09_wmma_qk", "A"), best(rows, "09_wmma_qk", "B")
     a0, b0 = best(rows, "02_causal_mask", "A"), best(rows, "04_multihead", "B")
     header(fig, t, "Best time per optimisation stage",
            f"Causal attention: {float(a0['ncu_ms']):.2f} → {float(a_end['ncu_ms']):.2f} ms on 1 head "

@@ -21,5 +21,4 @@ extract 05_s_registers       b890554 kernels/flash-attention.cuh
 extract 06_warp_partitioning bde48e3 kernels/flash-attention.cuh
 extract 07_fp16_smem         5687ebd kernels/flash-attention.cuh
 extract 08_double_buffering  c2d1ecf kernels/flash-attention.cuh
-extract 09_wmma_qk           5959273 kernels/flash_attention_wmma.cuh
-extract 09b_wmma_qk_fixed    9f657c5 kernels/flash_attention_wmma.cuh
+extract 09_wmma_qk           9f657c5 kernels/flash_attention_wmma.cuh   # race fix; 5959273 had the race

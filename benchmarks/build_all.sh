@@ -13,10 +13,10 @@ build() {   # build <out-name> <extra nvcc args...>
     fi
 }
 
-for s in "${@:-1 2 3 4 5 6 7 8 9 91}"; do
+for s in "${@:-1 2 3 4 5 6 7 8 9 10}"; do
     for st in $s; do build "bench_s$st" "-DSTAGE=$st" & done
 done
 if [[ $# -eq 0 ]]; then
-    for st in 8; do build "bench_s${st}_odd" -DSTAGE=$st -DODD_SHAPES & done
+    for st in 8 10; do build "bench_s${st}_odd" -DSTAGE=$st -DODD_SHAPES & done
 fi
 wait

@@ -15,8 +15,7 @@ one Nsight Compute metric set, and one methodology. Results, per-stage write-ups
 | `06_warp_partitioning` | `bde48e3` | two threads per row + shuffle reduction |
 | `07_fp16_smem` | `5687ebd` | fp16 Q/K/V storage, fp32 accumulation |
 | `08_double_buffering` | `c2d1ecf` | `cp.async` double-buffered K/V |
-| `09_wmma_qk` | `5959273` | WMMA tensor cores for `QKᵀ` (has a race; only 1-warp tiles are correct) |
-| `09b_wmma_qk_fixed` | `9f657c5` | stage 9 with the race and accumulator-reset fixes |
+| `09_wmma_qk` | `9f657c5` | WMMA tensor cores for `QKᵀ` (with the race and accumulator-reset fixes from `5959273`) |
 
 ## Methodology
 

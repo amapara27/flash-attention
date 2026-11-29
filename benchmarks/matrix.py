@@ -10,7 +10,7 @@ STAGES = {   # stage id (STAGE macro) -> stage name
     7: "07_fp16_smem",
     8: "08_double_buffering",
     9: "09_wmma_qk",
-    91: "09b_wmma_qk_fixed",
+    10: "10_mma",
 }
 
 WORKLOADS = {   # id -> (fixture, causal)
@@ -23,16 +23,15 @@ STAGE_WORKLOADS = {
     1: ["A0"],
     2: ["A0", "A"],
     3: ["A"],
-    **{s: ["A", "B"] for s in (4, 5, 6, 7, 8, 9, 91)},
+    **{s: ["A", "B"] for s in (4, 5, 6, 7, 8, 9, 10)},
 }
 
 # every stage is offered the full grid; the harness reports UNSUPPORTED for configs over 48 KB smem
-# (or B_c != 32 for the committed wmma kernel)
 TILES = [(br, bc) for br in (16, 32, 64, 128) for bc in (16, 32, 64)]
 
 # ragged-shape correctness checks (bench_s<n>_odd, built with -DODD_SHAPES), not profiled
 ODD_FIXTURES = ["large_odd", "batch_odd"]
-ODD_STAGES = [8]
+ODD_STAGES = [8, 10]
 
 
 def binary(stage):
