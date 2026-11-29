@@ -22,3 +22,4 @@ benchmarks/results/raw/
 benchmarks/stages/*/kernel.cuh
 benchmarks/charts/*.svg
 !benchmarks/results/*.csv
+.venv

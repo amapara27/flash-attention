@@ -5,8 +5,8 @@ For each PASS row in results/correctness.csv (workloads A0 / A / B):
      1 warmup launch skipped + 5 launches profiled  -> results/raw/<stage>/<name>.ncu-rep (+ .csv)
   2. bench --mode time (boost clocks, no profiler, median of 50)  -> results/timing.csv
 
-Existing reports are reused unless --force. Needs GPU perf-counter access
-(admin terminal, or NVIDIA Control Panel > Developer > Manage GPU Performance Counters > all users).
+Existing reports are reused unless --force. Needs GPU perf-counter access. Under WSL2 this is set on the Windows host:
+NVIDIA Control Panel > Developer > Manage GPU Performance Counters > all users, then `wsl --shutdown`.
 
 usage: python run_ncu.py [--force] [stage_name_prefix ...]      e.g. python run_ncu.py 06 07
 """
@@ -19,8 +19,7 @@ from pathlib import Path
 from matrix import STAGES
 
 ROOT = Path(__file__).parent
-NCU = os.environ.get(
-    "NCU", r"C:\Program Files\NVIDIA Corporation\Nsight Compute 2025.1.0\target\windows-desktop-win7-x64\ncu.exe")
+NCU = os.environ.get("NCU", "ncu")
 RAW = ROOT / "results" / "raw"
 TIMING = ROOT / "results" / "timing.csv"
 STAGE_ID = {v: k for k, v in STAGES.items()}
@@ -36,7 +35,7 @@ def report_name(r):
 
 
 def bench_args(r, mode):
-    return [str(ROOT / f"bin/bench_s{STAGE_ID[r['stage']]}.exe"), "--fixture", f"fixtures/{r['fixture']}",
+    return [str(ROOT / f"bin/bench_s{STAGE_ID[r["stage"]]}"), "--fixture", f"fixtures/{r['fixture']}",
             "--causal", r["causal"], "--br", r["br"], "--bc", r["bc"], "--mode", mode]
 
 

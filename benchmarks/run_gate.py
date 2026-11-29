@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from matrix import STAGES, WORKLOADS, STAGE_WORKLOADS, TILES, ODD_FIXTURES, binary
+from matrix import STAGES, WORKLOADS, STAGE_WORKLOADS, TILES, ODD_FIXTURES, ODD_STAGES, binary
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "results" / "correctness.csv"
@@ -60,14 +60,14 @@ def main():
                     rows.append(r)
                     print(f"{STAGES[s]:22s} {wl:3s} {br:3d}x{bc:<3d} {r['status']:10s} "
                           f"err={r.get('max_err', '')} vs_fp32={r.get('max_err_vs_fp32', '')}", flush=True)
-        if s == 8:
+        if s in ODD_STAGES:
             for fixture in ODD_FIXTURES:
                 for causal in (0, 1):
                     for br, bc in TILES:
-                        r = gate("bin/bench_s8_odd.exe", STAGES[8], fixture, causal, br, bc, 3, "odd")
+                        r = gate(f"bin/bench_s{s}_odd", STAGES[s], fixture, causal, br, bc, 3, "odd")
                         if r:
                             rows.append(r)
-                            print(f"{STAGES[8]:22s} {fixture}/c{causal} {br:3d}x{bc:<3d} {r['status']:10s} "
+                            print(f"{STAGES[s]:22s} {fixture}/c{causal} {br:3d}x{bc:<3d} {r['status']:10s} "
                                   f"err={r.get('max_err', '')} vs_fp32={r.get('max_err_vs_fp32', '')}", flush=True)
 
     # merge with rows for stages not re-run

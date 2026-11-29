@@ -30,9 +30,10 @@ STAGE_WORKLOADS = {
 # (or B_c != 32 for the committed wmma kernel)
 TILES = [(br, bc) for br in (16, 32, 64, 128) for bc in (16, 32, 64)]
 
-# ragged-shape correctness checks (bench_s8_odd), not profiled
+# ragged-shape correctness checks (bench_s<n>_odd, built with -DODD_SHAPES), not profiled
 ODD_FIXTURES = ["large_odd", "batch_odd"]
+ODD_STAGES = [8]
 
 
 def binary(stage):
-    return f"bin/bench_s{stage}.exe"
+    return f"bin/bench_s{stage}"

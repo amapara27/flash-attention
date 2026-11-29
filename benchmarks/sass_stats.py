@@ -10,7 +10,7 @@ from collections import Counter
 
 stage = sys.argv[1]
 filt = sys.argv[2] if len(sys.argv) > 2 else ""
-sass = subprocess.run(["cuobjdump", "-sass", f"bin/bench_s{stage}.exe"], capture_output=True, text=True).stdout
+sass = subprocess.run(["cuobjdump", "-sass", f"bin/bench_s{stage}"], capture_output=True, text=True).stdout
 
 for block in sass.split("Function : ")[1:]:
     name = block.split("\n", 1)[0].strip()

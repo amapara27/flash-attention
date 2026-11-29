@@ -6,7 +6,7 @@ FLAGS="-O3 -arch=sm_86 -lineinfo -std=c++17"
 
 build() {   # build <out-name> <extra nvcc args...>
     local name=$1; shift
-    if cmd //c ".\\nvcc.bat $FLAGS $* bench.cu -o bin/$name.exe" > "bin/build_$name.log" 2>&1; then
+    if nvcc $FLAGS "$@" bench.cu -o "bin/$name" > "bin/build_$name.log" 2>&1; then
         echo "OK   $name"
     else
         echo "FAIL $name (see bin/build_$name.log)"
@@ -16,5 +16,7 @@ build() {   # build <out-name> <extra nvcc args...>
 for s in "${@:-1 2 3 4 5 6 7 8 9 91}"; do
     for st in $s; do build "bench_s$st" "-DSTAGE=$st" & done
 done
-[[ $# -eq 0 ]] && build bench_s8_odd -DSTAGE=8 -DODD_SHAPES &
+if [[ $# -eq 0 ]]; then
+    for st in 8; do build "bench_s${st}_odd" -DSTAGE=$st -DODD_SHAPES & done
+fi
 wait

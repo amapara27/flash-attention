@@ -19,8 +19,8 @@ copy large_odd   large_odd            "1 517 1 64 48"
 copy batch_odd   batch_odd            "2 517 3 64 48"
 
 mkdir -p bin
-if [[ ! -f bin/make_refs.exe ]]; then
-    cmd //c ".\\nvcc.bat -O3 -arch=sm_86 -Xcompiler /openmp,/O2 make_refs.cu -o bin/make_refs.exe" > bin/build_make_refs.log 2>&1 \
+if [[ ! -f bin/make_refs ]]; then
+    nvcc -O3 -arch=sm_86 -Xcompiler -fopenmp,-O2 make_refs.cu -lgomp -o bin/make_refs > bin/build_make_refs.log 2>&1 \
         || { echo "make_refs build failed - see bin/build_make_refs.log"; exit 1; }
 fi
-./bin/make_refs.exe fixtures/single_4096 fixtures/batch4_4096 fixtures/large_odd fixtures/batch_odd
+./bin/make_refs fixtures/single_4096 fixtures/batch4_4096 fixtures/large_odd fixtures/batch_odd
