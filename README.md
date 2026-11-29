@@ -74,78 +74,103 @@ the end.
 The target design (stage 10) with the memory level each piece lives in:
 
 ```mermaid
-flowchart LR
-  subgraph HBM["Global memory · [B, N, H, D] fp16"]
-    direction TB
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+flowchart TB
+  subgraph HBM["Global memory (HBM) · [B, N, H, D] · fp16"]
+    direction LR
     Q[("Q")]
     K[("K")]
     V[("V")]
-    O[("O · fp32")]
   end
 
-  subgraph BLOCK["One thread block · B_r query rows · B_r / 16 warps"]
+  subgraph SMEM["Shared memory · one thread block, B_r query rows"]
     direction LR
-    subgraph SMEM["Shared memory"]
-      direction TB
-      Qs["Qs<br/>B_r × d"]
-      KV["Ks, Vs<br/>2 buffers × B_c × d"]
-    end
-    subgraph REG["Registers · one warp = 16 rows"]
-      direction TB
-      SACC["S_acc<br/>B_c/8 × m16n8 tiles"]
-      SOFT["online softmax<br/>m, ℓ per row · 2 quad shuffles"]
-      PF["P fragments<br/>fp16, C layout reused as A layout"]
-      OACC["O_acc<br/>D_V/8 × m16n8 tiles"]
-    end
-    TC{{"Tensor cores<br/>mma.sync m16n8k16"}}
+    Qs["<b>Qs</b><br/>B_r × d · loaded once"]
+    Ks["<b>Ks</b> × 2 buffers<br/>tile j + prefetch j+1"]
+    Vs["<b>Vs</b> × 2 buffers<br/>tile j + prefetch j+1"]
   end
+
+  subgraph CHIP["Registers + tensor cores · one warp, 16 query rows"]
+    direction LR
+    MMA1{{"<b>mma.sync</b><br/>S = Q·Kᵀ"}} --> S["<b>S</b><br/>fp32 accumulators"]
+    S --> SM["<b>online softmax</b><br/>mask · row max · rescale m, ℓ"]
+    SM --> P["<b>P</b><br/>fp16, same registers"]
+    P --> MMA2{{"<b>mma.sync</b><br/>O += P·V"}}
+    MMA2 --> OA["<b>O_acc</b><br/>fp32"]
+  end
+
+  OUT[("O · HBM · fp32")]
 
   Q -->|"once per block"| Qs
-  K -->|"cp.async, tile j+1 during tile j"| KV
-  V -->|"cp.async"| KV
-  Qs -->|"A fragments"| TC
-  KV -->|"B fragments: K rows"| TC
-  TC -->|"QKᵀ"| SACC
-  SACC --> SOFT --> PF
-  PF -->|"A fragments"| TC
-  KV -->|"B fragments: V, transposed"| TC
-  TC -->|"P·V"| OACC
-  SOFT -.->|"corr = exp2(m_old − m_new)"| OACC
-  OACC -->|"÷ ℓ, once per block"| O
+  K -->|"cp.async, every tile"| Ks
+  V -->|"cp.async, every tile"| Vs
+  Qs --> MMA1
+  Ks --> MMA1
+  Vs --> MMA2
+  OA -->|"÷ ℓ, once per block"| OUT
 
-  classDef done fill:#1f6f43,stroke:#5fd08e,color:#fff
-  classDef todo fill:#3a3f4b,stroke:#9aa3b2,color:#fff,stroke-dasharray:4 3
-  class SACC done
-  class SOFT,PF,OACC todo
+  classDef hbm fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
+  classDef smem fill:#ccfbf1,stroke:#0f766e,stroke-width:1.5px,color:#042f2e
+  classDef reg fill:#ede9fe,stroke:#6d28d9,stroke-width:1.5px,color:#2e1065
+  classDef tc fill:#ffedd5,stroke:#c2410c,stroke-width:2px,color:#431407
+  class Q,K,V,OUT hbm
+  class Qs,Ks,Vs smem
+  class S,SM,P,OA reg
+  class MMA1,MMA2 tc
+  style HBM fill:#f1f5f9,stroke:#94a3b8
+  style SMEM fill:#f0fdfa,stroke:#5eead4
+  style CHIP fill:#f5f3ff,stroke:#c4b5fd
 ```
 
-Green is on tensor cores already; dashed is the rest of stage 10. Q and O cross the chip boundary once per
+Read it top to bottom: inputs come down from HBM (grey) into shared memory (teal), the two matmuls run on tensor cores
+(orange), and the softmax works on the same registers in between (purple). Q and O cross the chip boundary once per
 block, K and V once per tile, and S and P never leave the chip.
 
 One K/V iteration of that loop, in order:
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "actorBkg": "#ffffff", "actorBorder": "#475569", "actorTextColor": "#0f172a", "signalColor": "#475569", "signalTextColor": "#0f172a", "noteBkgColor": "#ffffff", "noteBorderColor": "#94a3b8", "noteTextColor": "#0f172a", "loopTextColor": "#0f172a", "labelBoxBkgColor": "#ffffff", "labelBoxBorderColor": "#94a3b8", "labelTextColor": "#0f172a"}, "sequence": {"mirrorActors": false, "messageAlign": "left", "boxMargin": 8, "noteMargin": 8}}}%%
 sequenceDiagram
-  autonumber
-  participant G as Global (K, V)
-  participant SH as Shared (Ks, Vs × 2)
-  participant W as Warp registers
-  participant TC as Tensor cores
-  Note over G,TC: tile j is already in buffer j % 2 (prefetched last iteration)
-  G->>SH: cp.async tile j+1 into buffer (j+1) % 2
-  SH-->>W: wait_prior(1) + __syncthreads(): tile j visible
-  loop B_c/8 key pieces × D_K/16 chunks of d
-    SH->>W: K fragments (b0, b1)
-    W->>TC: mma.sync(S_acc[n], Q frag, K frag)
+  box rgb(241, 245, 249) Memory
+    participant G as Global memory
+    participant SH as Shared memory
   end
-  W->>W: scale + mask by index, rowmax via xor 1 / xor 2
-  W->>W: rescale O_acc and ℓ by exp2(m_old − m_new)
-  W->>W: P = exp2(S − m), packed to half2
-  loop B_c/16 key slices × D_V/8 output tiles
-    SH->>W: V fragments (gather now, ldmatrix.trans later)
-    W->>TC: mma.sync(O_acc[n], P frag, V frag)
+  box rgb(245, 243, 255) One warp
+    participant W as Registers
+    participant TC as Tensor cores
   end
-  W-->>SH: __syncthreads(): buffer j % 2 free for tile j+2
+
+  rect rgb(204, 251, 241)
+    Note over G,SH: 1 · Prefetch, overlapping everything below
+    G-)SH: cp.async K, V tile j+1 into the other buffer
+    SH-->>W: wait_prior(1) + __syncthreads: tile j ready
+  end
+
+  rect rgb(255, 237, 213)
+    Note over W,TC: 2 · S = Q·Kᵀ
+    loop every 16 × 8 piece of S
+      SH->>W: K fragments
+      W->>TC: mma.sync
+      TC-->>W: S accumulators
+    end
+  end
+
+  rect rgb(237, 233, 254)
+    Note over W: 3 · Online softmax, registers only
+    W->>W: scale + causal mask, row max (2 shuffles)
+    W->>W: rescale O_acc and ℓ, P = exp2(S − m)
+  end
+
+  rect rgb(255, 237, 213)
+    Note over W,TC: 4 · O += P·V
+    loop every 16 × 8 piece of O
+      SH->>W: V fragments
+      W->>TC: mma.sync, P straight from registers
+      TC-->>W: O accumulators
+    end
+  end
+
+  W-->>SH: 5 · __syncthreads: buffer j free for tile j+2
 ```
 
 The last barrier is the one the first WMMA commit dropped: without it, a fast warp's `cp.async` for tile j+2
@@ -161,16 +186,41 @@ No kernel was written before a reference existed, and no optimisation was kept b
 profiled:
 
 ```mermaid
-flowchart LR
-  A["reference/attention.py<br/>plain attention"] -->|"matches F.scaled_dot_product_attention"| B["reference/flash_attention.py<br/>tiled online softmax + trace"]
-  B -->|"dump_trace.py"| C["fixtures (.f32)<br/>traces (.npz)"]
-  C --> D["make_refs.cu<br/>fp64 CPU references"]
-  D --> E["run_gate.py<br/>every stage × workload × tile"]
-  E -->|"PASS only"| F["run_ncu.py<br/>69 metrics, median of 5"]
-  F --> G["summarize.py<br/>summary.csv"]
-  G --> H["make_charts.py<br/>charts/"]
-  E -.->|"FAIL"| X["trace diff:<br/>which tile iteration diverged"]
-  X -.-> B
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+flowchart TB
+  subgraph PY["1 · Ground truth · PyTorch"]
+    direction LR
+    A["<b>attention.py</b><br/>softmax(QKᵀ)·V"] -->|"must match SDPA"| B["<b>flash_attention.py</b><br/>tiled online softmax"]
+    B --> C["<b>dump_trace.py</b><br/>fixtures + per-tile traces"]
+  end
+
+  subgraph CHECK["2 · Correctness"]
+    direction LR
+    D["<b>make_refs.cu</b><br/>fp64 CPU reference"] --> E{"<b>run_gate.py</b><br/>every stage × tile"}
+    E -.->|"FAIL"| X["<b>diff the traces</b><br/>find the bad tile"]
+  end
+
+  subgraph MEASURE["3 · Measurement"]
+    direction LR
+    F["<b>run_ncu.py</b><br/>69 metrics · median of 5"] --> G["<b>summarize.py</b><br/>summary.csv"] --> H["<b>make_charts.py</b><br/>charts/"]
+  end
+
+  PY -->|"inputs + traces"| CHECK
+  CHECK -->|"PASS"| MEASURE
+
+  classDef py fill:#dbeafe,stroke:#1d4ed8,stroke-width:1.5px,color:#172554
+  classDef chk fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#052e16
+  classDef gate fill:#bbf7d0,stroke:#15803d,stroke-width:2px,color:#052e16
+  classDef mes fill:#ffedd5,stroke:#c2410c,stroke-width:1.5px,color:#431407
+  class A,B,C py
+  class D chk
+  class E gate
+  classDef fail fill:#fee2e2,stroke:#b91c1c,stroke-width:1.5px,stroke-dasharray:5 4,color:#450a0a
+  class X fail
+  class F,G,H mes
+  style PY fill:#eff6ff,stroke:#93c5fd
+  style CHECK fill:#f0fdf4,stroke:#86efac
+  style MEASURE fill:#fff7ed,stroke:#fdba74
 ```
 
 1. **Reference first.** The PyTorch tiled reference is verified against a manual attention *and* PyTorch SDPA before
@@ -187,30 +237,45 @@ flowchart LR
 Each stage fixed what the previous profile pointed at, and several problems were only fixed stages later:
 
 ```mermaid
-flowchart TD
-  S1["1 · Tiled<br/>3.42 ms (non-causal)"] -->|"+ causal mask"| S2["2 · Causal mask<br/>8.82 ms"]
-  S2 -->|"skip tiles above the diagonal"| S3["3 · Tile skipping<br/>7.39 ms"]
-  S3 -->|"grid over heads and batch"| S4["4 · Multi-head<br/>18.20 ms · 4 heads"]
-  S4 -->|"compile-time loop bounds"| S5["5 · S in registers<br/>4.55 ms"]
-  S5 -->|"two threads per row"| S6["6 · Warp partitioning<br/>5.26 ms"]
-  S6 -->|"fp16 storage"| S7["7 · fp16<br/>3.80 ms"]
-  S7 -->|"cp.async double buffer"| S8["8 · Double buffering<br/>2.74 ms"]
-  S8 -->|"WMMA for QKᵀ"| S9["9 · WMMA<br/>2.66 ms"]
-  S9 -->|"mma.sync, S in registers"| S10["10 · mma.sync<br/>in progress"]
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+flowchart TB
+  subgraph E1["Correct first · 1 head"]
+    direction LR
+    S1["<b>1 · Tiled</b><br/>3.42 ms · non-causal"] -->|"+ causal"| S2["<b>2 · Causal mask</b><br/>8.82 ms · 0.39×"]
+    S2 -->|"skip tiles"| S3["<b>3 · Tile skipping</b><br/>7.39 ms · 1.19×"]
+    S3 -->|"+ heads"| S4["<b>4 · Multi-head</b><br/>18.20 ms on 4 heads"]
+  end
 
-  S2 -.->|"94 regs: Q re-read per key,<br/>fixed by full unroll"| S5
-  S6 -.->|"128 B offset: 2-way conflicts,<br/>fixed by 64 B rows"| S7
-  S9 -.->|"S round trip: 61% conflicts"| S10
-  S8 -.->|"prefetch before skip: 2× bytes"| R["roadmap:<br/>skip-aware prefetch"]
+  subgraph E2["Memory access · 4 heads"]
+    direction LR
+    S5["<b>5 · S in registers</b><br/>4.55 ms · 4.00×<br/><i>also undoes stage 2</i>"] -->|"2 threads / row"| S6["<b>6 · Warp partitioning</b><br/>5.26 ms · 0.86×"]
+    S6 -->|"fp16"| S7["<b>7 · fp16 storage</b><br/>3.80 ms · 1.38×"]
+  end
 
-  classDef slower fill:#7a2e2e,stroke:#ff7b6e,color:#fff
-  classDef wip fill:#3a3f4b,stroke:#9aa3b2,color:#fff,stroke-dasharray:4 3
+  subgraph E3["Latency and tensor cores · 4 heads"]
+    direction LR
+    S8["<b>8 · Double buffering</b><br/>2.74 ms · 1.39×"] -->|"WMMA"| S9["<b>9 · WMMA QKᵀ</b><br/>2.66 ms · 1.03×"]
+    S9 -->|"mma.sync"| S10["<b>10 · mma.sync</b><br/>in progress"]
+  end
+
+  E1 -->|"unroll the loops"| E2
+  E2 -->|"cp.async"| E3
+
+  classDef base fill:#e2e8f0,stroke:#475569,stroke-width:1.5px,color:#0f172a
+  classDef faster fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#052e16
+  classDef slower fill:#fee2e2,stroke:#b91c1c,stroke-width:1.5px,color:#450a0a
+  classDef wip fill:#f8fafc,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 4,color:#0f172a
+  class S1,S4 base
+  class S3,S5,S7,S8,S9 faster
   class S2,S6 slower
-  class S10,R wip
+  class S10 wip
+  style E1 fill:#f8fafc,stroke:#cbd5e1
+  style E2 fill:#f8fafc,stroke:#cbd5e1
+  style E3 fill:#f8fafc,stroke:#cbd5e1
 ```
 
-Times are the best tile per stage: 1 head through stage 3, 4 heads from stage 4. Red stages got *slower*; dotted edges
-are problems a profile found that a later stage fixed.
+Best tile per stage: 1 head through stage 3, 4 heads from stage 4; × is the speedup over the stage before. Green got
+faster, red got *slower*, grey added a feature. Stage 5's unroll also fixed the Q re-reads stage 2 introduced.
 
 | # | Stage | What changed | Kernel |
 |---|---|---|---|
@@ -321,21 +386,35 @@ softmax changes. It still costs a round trip of every score through shared memor
 goes away when the softmax runs on the accumulator registers and P feeds the second `mma.sync` directly.
 
 ```mermaid
-flowchart LR
-  A["layout test<br/>one warp, one mma"]:::done --> B["QKᵀ on mma.sync<br/>S stored to smem in C layout"]:::done
-  B --> C["Q fragments<br/>hoisted out of the loop"]:::todo
-  C --> D["softmax in registers<br/>quad shuffles, S_smem deleted"]:::todo
-  D --> E["P·V on mma.sync<br/>P from S registers"]:::todo
-  E --> F["11 · ldmatrix(.trans)"]:::next
-  F --> G["12 · swizzled smem<br/>remove 8-way conflicts"]:::next
-  E --> H["skip-aware prefetch"]:::next
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Arial, Helvetica, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "#f8fafc", "clusterBorder": "#cbd5e1"}, "flowchart": {"curve": "basis", "nodeSpacing": 36, "rankSpacing": 52, "padding": 14}}}%%
+flowchart TB
+  subgraph NOW["Stage 10 · mma.sync"]
+    direction LR
+    A["<b>Layout test</b><br/>one warp, one mma"] --> B["<b>QKᵀ on mma.sync</b><br/>S via smem for now"]
+    B --> C["<b>Q fragments</b><br/>loaded once"]
+    C --> D["<b>Softmax in registers</b><br/>S never in smem"]
+    D --> E["<b>P·V on mma.sync</b><br/>P from registers"]
+  end
 
-  classDef done fill:#1f6f43,stroke:#5fd08e,color:#fff
-  classDef todo fill:#2c4f9e,stroke:#85a6ff,color:#fff
-  classDef next fill:#3a3f4b,stroke:#9aa3b2,color:#fff,stroke-dasharray:4 3
+  subgraph NEXT["After stage 10"]
+    direction LR
+    F["<b>ldmatrix</b><br/>+ .trans for V"] --> G["<b>Swizzled smem</b><br/>no fragment conflicts"]
+    H["<b>Skip-aware prefetch</b><br/>stop loading skipped tiles"]
+  end
+
+  NOW --> NEXT
+
+  classDef done fill:#dcfce7,stroke:#15803d,stroke-width:1.5px,color:#052e16
+  classDef todo fill:#dbeafe,stroke:#1d4ed8,stroke-width:1.5px,color:#172554
+  classDef later fill:#f8fafc,stroke:#64748b,stroke-width:1.5px,stroke-dasharray:5 4,color:#0f172a
+  class A,B done
+  class C,D,E todo
+  class F,G,H later
+  style NOW fill:#f8fafc,stroke:#cbd5e1
+  style NEXT fill:#f8fafc,stroke:#cbd5e1
 ```
 
-Each step passes the correctness gate before the next begins.
+Green is done, blue is the rest of stage 10, dashed is next. Each step passes the correctness gate before the next begins.
 
 ### Known issue
 
