@@ -19,7 +19,11 @@ next_steps.md
 benchmarks/bin/
 benchmarks/fixtures/
 benchmarks/results/raw/
-benchmarks/stages/*/kernel.cuh
 benchmarks/charts/*.svg
 !benchmarks/results/*.csv
 .venv
+
+# generated / local
+traces/
+learning/mma_layout
+.idea/

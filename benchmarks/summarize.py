@@ -5,6 +5,7 @@ Sources: results/correctness.csv (every config, incl. FAIL / not profiled),
          results/timing.csv (boost-clock wall time).
 """
 import csv
+import sys
 import statistics
 from pathlib import Path
 
@@ -143,6 +144,15 @@ def main():
         if m.get("global_ld_requests"):
             row["global_ld_sectors_per_req"] = m["global_ld_sectors"] / m["global_ld_requests"]
         out.append(row)
+
+    # refuse to overwrite summary.csv with rows that have no profiler data
+    profiled = {r["stage"] for r in out if r.get("ncu_ms")}
+    missing = sorted({r["stage"] for r in out} - profiled)
+    if not profiled:
+        sys.exit(f"no ncu reports under {RES / 'raw'} - run run_ncu.py first; summary.csv left unchanged")
+    if missing and "--allow-missing" not in sys.argv:
+        sys.exit("no ncu reports for: " + ", ".join(missing)
+                 + " - profile them or pass --allow-missing; summary.csv left unchanged")
 
     cols = base + [c for c in SHORT.values() if c not in base]
     with open(RES / "summary.csv", "w", newline="") as f:

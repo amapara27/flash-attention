@@ -5,17 +5,9 @@ one Nsight Compute metric set, and one methodology. Results, per-stage write-ups
 
 ## Stages
 
-| Stage | Commit | What it adds |
-|---|---|---|
-| `01_tiled` | `c4ad580` | multi-block, multi-tile FA2 with online softmax (non-causal) |
-| `02_causal_mask` | `7de13d3` | per-element causal mask |
-| `03_tile_skipping` | `81bc58e` | skip fully-masked K/V tiles |
-| `04_multihead` | `3249aeb` | batched multi-head grid |
-| `05_s_registers` | `b890554` | `S` in registers (compile-time loops) |
-| `06_warp_partitioning` | `bde48e3` | two threads per row + shuffle reduction |
-| `07_fp16_smem` | `5687ebd` | fp16 Q/K/V storage, fp32 accumulation |
-| `08_double_buffering` | `c2d1ecf` | `cp.async` double-buffered K/V |
-| `09_wmma_qk` | `9f657c5` | WMMA tensor cores for `QKᵀ` (with the race and accumulator-reset fixes from `5959273`) |
+The stage kernels live in [`../stages/`](../stages), each extracted verbatim from the commit that finished it; the
+index there lists commits, changes and what profiling showed. Stage 10 builds from the live
+[`../kernels/flash_attention_mma.cuh`](../kernels/flash_attention_mma.cuh).
 
 ## Methodology
 
@@ -30,23 +22,41 @@ one Nsight Compute metric set, and one methodology. Results, per-stage write-ups
 
 ## Reproducing
 
-Requirements: an sm_86 GPU, CUDA 12.x, MSVC (VS 2022) for `nvcc` on Windows, Nsight Compute, Python 3 (standard library only
-for these scripts; PyTorch for the fixture step), and Git Bash for the `.sh` scripts.
+Requirements: an sm_86 GPU (change `-arch` in `build_all.sh` for others), CUDA 12.x, Nsight Compute, and Python 3.
+The harness scripts use only the standard library; the fixture step needs PyTorch and NumPy, and `make_charts.py`
+needs matplotlib.
 
 ```bash
-python reference/dump_trace.py         # 1. PyTorch fixtures -> ../matrices
+(cd reference && python dump_trace.py) # 1. PyTorch fixtures -> matrices/ (run from reference/: paths are relative)
 bash benchmarks/make_fixtures.sh       # 2. copy inputs + fp64 references -> benchmarks/fixtures
-bash benchmarks/extract_stages.sh      # 3. each stage's kernel from git -> benchmarks/stages/*/kernel.cuh
-bash benchmarks/build_all.sh           # 4. one binary per stage (parallel; ~10 min)
+bash benchmarks/extract_stages.sh      # 3. (re)extract each stage's kernel from git -> stages/*/kernel.cuh
+bash benchmarks/build_all.sh           # 4. one binary per stage (parallel; ~6-10 min)
 python benchmarks/run_gate.py          # 5. correctness gate -> results/correctness.csv
 python benchmarks/run_ncu.py           # 6. profile + time every passing config -> results/raw/, results/timing.csv
 python benchmarks/summarize.py         # 7. -> results/summary.csv
+python benchmarks/make_charts.py       # 8. -> charts/*.png
 ```
 
-- `nvcc.bat` assumes VS 2022 Professional; set `VCVARS` to your `vcvars64.bat` otherwise. `run_ncu.py` reads `NCU` for the
-  path to `ncu.exe`.
-- Step 6 needs access to GPU performance counters: run it from an administrator terminal, or enable *NVIDIA Control Panel →
-  Developer → Manage GPU Performance Counters → Allow access to all users*. Existing reports are reused unless `--force`.
+Step 3 is only needed to regenerate `stages/` from git history; the extracted kernels are committed.
+
+**Linux / WSL** (what it runs on now)
+- `nvcc` and `ncu` come from `/usr/local/cuda/bin`; `run_ncu.py` reads `NCU` if `ncu` isn't on `PATH`.
+- Step 6 needs access to GPU performance counters. On native Linux, run as root or load the driver with
+  `NVreg_RestrictProfilingToAdminUsers=0`. On WSL the Windows driver controls it: *NVIDIA Control Panel → Desktop →
+  Enable Developer Settings → Developer → Manage GPU Performance Counters → Allow access to all users*, then
+  `wsl --shutdown`.
+
+**Windows** (the original setup)
+- `nvcc` needs MSVC: run from a *x64 Native Tools Command Prompt for VS 2022*, or call `vcvars64.bat` first. Run the
+  `.sh` scripts from Git Bash, and set `NCU` to the path of `ncu.exe`.
+- Step 6: run from an administrator terminal, or enable *Manage GPU Performance Counters → Allow access to all users*
+  as above.
+
+**Notes**
+- `run_ncu.py` reuses existing reports unless `--force`. `summarize.py` refuses to overwrite `summary.csv` if any stage
+  has no reports (`--allow-missing` to override), so profile everything before summarising.
+- `make_charts.py` uses Segoe UI on Windows and falls back to DejaVu Sans elsewhere, so charts regenerated on Linux use a
+  different font.
 - `sass_stats.py <stage> [name filter]` prints static SASS instruction counts per kernel instantiation (`LDS` widths,
   `LDL`/`STL`, `FFMA`, `HMMA`, …). It was used to confirm the register-allocation findings in stages 2 and 5.
 
@@ -56,18 +66,19 @@ python benchmarks/summarize.py         # 7. -> results/summary.csv
 benchmarks/
 ├── bench.cu            # harness: one binary per stage (-DSTAGE=n), modes check / profile / time
 ├── make_refs.cu        # fp64 CPU attention references (fp32 and fp16-rounded inputs, causal and non-causal)
-├── extract_stages.sh   # stage kernels from git history
+├── extract_stages.sh   # stage kernels from git history -> ../stages
 ├── make_fixtures.sh    # fixtures from ../matrices + make_refs
 ├── build_all.sh        # parallel build of every stage
-├── nvcc.bat            # loads MSVC so nvcc finds cl.exe
 ├── matrix.py           # which stages run which workloads and tiles
 ├── metrics.txt         # the Nsight Compute metric set
 ├── run_gate.py         # correctness gate
 ├── run_ncu.py          # profiling + wall-time
 ├── summarize.py        # ncu CSVs -> results/summary.csv
 ├── sass_stats.py       # static SASS counts
+├── make_charts.py      # summary.csv -> charts/ (light + dark)
+├── sdpa_baseline.py    # PyTorch SDPA (FA2 backend) on the same workloads
 ├── RESULTS.md          # progression, findings, per-stage write-ups, tile sweeps
 └── results/            # correctness.csv, summary.csv, timing.csv
 ```
 
-Generated and not committed: `bin/`, `fixtures/`, `stages/*/kernel.cuh`, `results/raw/`.
+Generated and not committed: `bin/`, `fixtures/`, `results/raw/`.

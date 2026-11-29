@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Writes each stage's kernel to stages/<stage>/kernel.cuh, straight from the commit that finished it.
+# Writes each stage's kernel to ../stages/<stage>/kernel.cuh, straight from the commit that finished it.
 # Stages 1-3 lived in a single .cu with main(); only the kernel (the first N lines) is taken.
 cd "$(dirname "$0")"
 
 extract() {   # extract <stage dir> <commit> <path> [first N lines]
-    mkdir -p "stages/$1"
+    mkdir -p "../stages/$1"
     if [[ -n "$4" ]]; then
-        git show "$2:$3" | head -n "$4" > "stages/$1/kernel.cuh"
+        git show "$2:$3" | head -n "$4" > "../stages/$1/kernel.cuh"
     else
-        git show "$2:$3" > "stages/$1/kernel.cuh"
+        git show "$2:$3" > "../stages/$1/kernel.cuh"
     fi
     echo "$1  <-  $2:$3${4:+ (first $4 lines)}"
 }

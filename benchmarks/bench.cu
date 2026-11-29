@@ -30,31 +30,31 @@
 
 // ---------------------------------------------------------------- stage selection
 #if   STAGE == 1
-  #include "stages/01_tiled/kernel.cuh"
+  #include "../stages/01_tiled/kernel.cuh"
   #define STAGE_NAME "01_tiled"
 #elif STAGE == 2
-  #include "stages/02_causal_mask/kernel.cuh"
+  #include "../stages/02_causal_mask/kernel.cuh"
   #define STAGE_NAME "02_causal_mask"
 #elif STAGE == 3
-  #include "stages/03_tile_skipping/kernel.cuh"
+  #include "../stages/03_tile_skipping/kernel.cuh"
   #define STAGE_NAME "03_tile_skipping"
 #elif STAGE == 4
-  #include "stages/04_multihead/kernel.cuh"
+  #include "../stages/04_multihead/kernel.cuh"
   #define STAGE_NAME "04_multihead"
 #elif STAGE == 5
-  #include "stages/05_s_registers/kernel.cuh"
+  #include "../stages/05_s_registers/kernel.cuh"
   #define STAGE_NAME "05_s_registers"
 #elif STAGE == 6
-  #include "stages/06_warp_partitioning/kernel.cuh"
+  #include "../stages/06_warp_partitioning/kernel.cuh"
   #define STAGE_NAME "06_warp_partitioning"
 #elif STAGE == 7
-  #include "stages/07_fp16_smem/kernel.cuh"
+  #include "../stages/07_fp16_smem/kernel.cuh"
   #define STAGE_NAME "07_fp16_smem"
 #elif STAGE == 8
-  #include "stages/08_double_buffering/kernel.cuh"
+  #include "../stages/08_double_buffering/kernel.cuh"
   #define STAGE_NAME "08_double_buffering"
 #elif STAGE == 9
-  #include "stages/09_wmma_qk/kernel.cuh"
+  #include "../stages/09_wmma_qk/kernel.cuh"
   #define STAGE_NAME "09_wmma_qk"
 #elif STAGE == 10
   // work in progress - built from the live kernel, not an extracted commit

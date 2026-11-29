@@ -46,7 +46,8 @@ STAGES = [   # (summary.csv stage, label)
 ]
 FOOT = "RTX 3060 Ti · N = 4096, d = 64 · Nsight Compute duration, clocks locked to base · stage 9 = WMMA with the race fixed"
 
-plt.rcParams.update({"font.family": "Segoe UI", "svg.fonttype": "path", "axes.unicode_minus": False})
+plt.rcParams.update({"font.family": ["Segoe UI", "DejaVu Sans"],   # Segoe on Windows, DejaVu on Linux
+                      "svg.fonttype": "path", "axes.unicode_minus": False})
 
 
 # ---------------------------------------------------------------- data
