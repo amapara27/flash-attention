@@ -7,7 +7,7 @@ one Nsight Compute metric set, and one methodology. Per-stage write-ups, the sum
 
 The stage kernels live in [`../stages/`](../stages), each extracted verbatim from the commit that finished it; the
 index there lists commits, changes and what profiling showed. The library version of the final kernel,
-[`../kernels/fa2.cuh`](../kernels/fa2.cuh), is benchmarked through the `fa2` extension (`n_sweep.py`, `compare_sdpa.py`).
+[`../kernels/fa2.cuh`](../kernels/fa2.cuh), is benchmarked through the `fa2` extension (`n_sweep.py`, `compare_sdpa.py`, `model_shapes.py`).
 
 ## Methodology
 
@@ -79,6 +79,7 @@ benchmarks/
 ├── make_charts.py      # summary.csv -> charts/ (light + dark)
 ├── sdpa_baseline.py    # PyTorch SDPA (FA2 backend) and naive PyTorch on the ladder workloads
 ├── compare_sdpa.py     # fa2 extension vs SDPA: head dim x dtype x causal x N, same process
+├── model_shapes.py     # fa2 extension vs SDPA at GPT-2 small / Llama-2 7B attention shapes
 ├── n_sweep.py          # fa2 vs SDPA vs naive PyTorch, N = 512 ... 32k: time, memory, error
 ├── analysis.py         # % of peak and per-stage precision tables
 ├── env_capture.py      # GPU / driver / CUDA / commit / binary hashes / clock range -> results/env.json

@@ -3,7 +3,7 @@ PY        ?= .venv/bin/python
 BENCH     := benchmarks
 export TORCH_CUDA_ARCH_LIST ?= 8.6
 
-.PHONY: help ext test fixtures build gate sdpa compare sweep profile profile-full summarize analysis charts diagrams all clean
+.PHONY: help ext test fixtures build gate sdpa compare models sweep profile profile-full summarize analysis charts diagrams all clean
 
 help:            ## list targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 14
@@ -29,6 +29,9 @@ sdpa:            ## PyTorch SDPA (FA2 backend) on the ladder workloads
 
 compare: ext     ## fa2 vs SDPA, same process: head dim x dtype x causal x N
 	cd $(BENCH) && ../$(PY) compare_sdpa.py
+
+models: ext      ## fa2 vs SDPA at GPT-2 small and Llama-2 7B attention shapes
+	cd $(BENCH) && ../$(PY) model_shapes.py
 
 sweep: ext       ## fa2 vs SDPA vs naive PyTorch, N = 512 ... 32k (time + memory)
 	cd $(BENCH) && ../$(PY) n_sweep.py

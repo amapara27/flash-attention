@@ -5,7 +5,8 @@
 #
 #   build + test    stage binaries, fa2 extension, pytest                      bin/, tests
 #   gate            every stage x workload x tile vs fp64                       results/correctness.csv
-#   library         SDPA on the ladder workloads; fa2 vs SDPA grid; N sweep     results/{sdpa,sdpa_compare,n_sweep}.csv
+#   library         SDPA on the ladder workloads; fa2 vs SDPA grid + model shapes; N sweep
+#                                                                               results/{sdpa,sdpa_compare,model_shapes,n_sweep}.csv
 #   profile         Nsight Compute (clocks locked to base) + wall time          results/raw/, results/timing.csv
 #   report          summary, % of peak, precision, charts                       results/*.csv, charts/
 #   environment     GPU / driver / CUDA / commit / binary hashes / clock range  results/env.json, results/telemetry.csv
@@ -48,6 +49,7 @@ step "fa2 extension"  bash -c "cd .. && uv pip install --python .venv/bin/python
 step gate             python3 run_gate.py
 step "sdpa (ladder)"  "$PY" sdpa_baseline.py
 step "fa2 vs sdpa"    "$PY" compare_sdpa.py
+step "model shapes"   "$PY" model_shapes.py
 step "n sweep"        "$PY" n_sweep.py
 step "ncu 10-11"      python3 run_ncu.py 10 11
 step "ncu all"        python3 run_ncu.py

@@ -14,15 +14,15 @@ in and out of GPU memory. FlashAttention-2 is the algorithm that avoids that. Th
 on an RTX 3060 Ti, one profiled optimization at a time, with every kernel, the benchmarks and what each step showed.
 
 <p align="center">
-  <a href="#1-results">Results</a> &nbsp;·&nbsp;
-  <a href="#2-attention-and-flashattention">Attention</a> &nbsp;·&nbsp;
-  <a href="#3-how-this-kernel-works">How it works</a> &nbsp;·&nbsp;
-  <a href="#4-the-optimization-ladder">The ladder</a> &nbsp;·&nbsp;
-  <a href="#5-what-the-profiler-showed">Lessons</a> &nbsp;·&nbsp;
-  <a href="#6-how-its-verified">Verification</a> &nbsp;·&nbsp;
-  <a href="#7-use-it">Use it</a> &nbsp;·&nbsp;
-  <a href="#8-quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#9-whats-next">What's next</a> &nbsp;·&nbsp;
+  <a href="#1-results">Results</a> ·
+  <a href="#2-attention-and-flashattention">Attention</a> ·
+  <a href="#3-how-this-kernel-works">How it works</a> ·
+  <a href="#4-the-optimization-ladder">Ladder</a> ·
+  <a href="#5-what-the-profiler-showed">Lessons</a> ·
+  <a href="#6-how-its-verified">Verification</a> ·
+  <a href="#7-use-it">Use it</a> ·
+  <a href="#8-quick-start">Setup</a> ·
+  <a href="#9-whats-next">Next</a> ·
   <a href="#10-references">References</a>
 </p>
 
@@ -51,6 +51,26 @@ of dimension 64, a 4096-token sequence, on a 3060 Ti.
 - It's **as accurate as PyTorch's FlashAttention-2**. Both land within rounding of the same fp64 reference.
 - PyTorch's version is still about **1.8× faster** (that's being worked on). [What's next](#9-whats-next) covers where the
   gap comes from.
+
+<details>
+<summary>At real model sizes</summary>
+
+The table above is a small workload. At the attention shapes of GPT-2 small and Llama-2 7B (fp16, same process,
+best tile for this kernel), the gap is the same, about 2×, and errors match SDPA's in every case.
+From [`benchmarks/model_shapes.py`](benchmarks/model_shapes.py).
+
+| Model shape | Causal | This kernel | SDPA | SDPA / ours |
+|---|---|---:|---:|---:|
+| GPT-2 small: batch 8, 12 heads, d = 64, N = 1024 | yes | 0.91 ms (14.1 TF) | 0.48 ms (26.7 TF) | 0.53 |
+| GPT-2 small: batch 8, 12 heads, d = 64, N = 1024 | no | 1.56 ms (16.5 TF) | 0.79 ms (32.5 TF) | 0.51 |
+| GPT-2 small: batch 8, 12 heads, d = 64, N = 2048 | yes | 3.27 ms (15.8 TF) | 1.66 ms (31.1 TF) | 0.51 |
+| GPT-2 small: batch 8, 12 heads, d = 64, N = 2048 | no | 6.05 ms (17.0 TF) | 2.99 ms (34.5 TF) | 0.49 |
+| Llama-2 7B: batch 2, 32 heads, d = 128, N = 2048 | yes | 4.56 ms (15.1 TF) | 2.10 ms (32.8 TF) | 0.46 |
+| Llama-2 7B: batch 2, 32 heads, d = 128, N = 2048 | no | 8.16 ms (16.8 TF) | 3.95 ms (34.8 TF) | 0.48 |
+| Llama-2 7B: batch 1, 32 heads, d = 128, N = 4096 | yes | 9.04 ms (15.2 TF) | 4.15 ms (33.1 TF) | 0.46 |
+| Llama-2 7B: batch 1, 32 heads, d = 128, N = 4096 | no | 16.11 ms (17.1 TF) | 7.90 ms (34.8 TF) | 0.49 |
+
+</details>
 
 Per-stage numbers are in [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) and the charts are in
 [`benchmarks/charts/`](benchmarks/charts).
@@ -185,23 +205,23 @@ step is kept as the exact code that was benchmarked, in [`stages/`](stages).
   <img alt="The stages in order with their best times: 1 tiled 3.43 ms non-causal, 2 causal mask 8.83 ms (2.6× slower), 3 tile skipping 7.40 ms (1.19×), 4 multi-head 18.19 ms on 4 heads, then on 4 heads: 5 S in registers 4.60 ms (3.95×), 6 warp partitioning 5.11 ms (0.90×, slower), 7 fp16 storage 3.83 ms (1.33×), 8 double buffering 2.86 ms (1.34×), 9 WMMA QKᵀ 2.73 ms (1.05×), 10 mma.sync 1.07 ms (2.56×), 11 skip-aware prefetch 1.01 ms (1.06×), 12 diagonal-only masking 0.995 ms (1.01×), then 13 ldmatrix and 14 swizzled shared memory as work in progress." src="assets/diagrams/ladder_light.svg">
 </picture>
 
-Causal, 4096 tokens, d = 64, with the best tile for each stage. "vs previous" is on one head up to stage 4, then on
+Causal, 4096 tokens, d = 64, with the best tile for each stage. "Speedup" is over the previous stage, on one head up to stage 4, then on
 four heads, the same as the diagram. Each row links to its write-up.
 
-| # | Stage | What it does | 1 head | 4 heads | vs previous |
+| # | Stage | What it does | 1 head (ms) | 4 heads (ms) | Speedup |
 |---|---|---|---:|---:|---:|
-| 1 | [Tiled](docs/OPTIMIZATIONS.md#1--tiled) | The first correct kernel, one thread per query row | 3.43 ms¹ | — | — |
-| 2 | [Causal mask](docs/OPTIMIZATIONS.md#2--causal-mask) | Hide future keys | 8.83 ms | — | —¹ |
-| 3 | [Tile skipping](docs/OPTIMIZATIONS.md#3--tile-skipping) | Skip tiles that are entirely in the future | 7.40 ms | — | 1.19× |
-| 4 | [Multi-head](docs/OPTIMIZATIONS.md#4--multi-head) | Every head and batch in one launch | 7.65 ms | 18.19 ms | 0.97× |
-| 5 | [S in registers](docs/OPTIMIZATIONS.md#5--s-in-registers) | Keep the scores in registers | 3.07 ms | 4.60 ms | 3.95× |
-| 6 | [Warp partitioning](docs/OPTIMIZATIONS.md#6--warp-partitioning) | Two threads per row | 2.72 ms | 5.11 ms | 0.90× |
-| 7 | [fp16 storage](docs/OPTIMIZATIONS.md#7--fp16-storage) | Store Q, K, V in half precision | 2.16 ms | 3.83 ms | 1.33× |
-| 8 | [Double buffering](docs/OPTIMIZATIONS.md#8--double-buffering) | Load the next tile while computing this one | 1.03 ms | 2.86 ms | 1.34× |
-| 9 | [WMMA](docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ) | First matmul on tensor cores | 0.831 ms | 2.73 ms | 1.05× |
-| 10 | [mma.sync](docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores, softmax in registers | 0.351 ms | 1.07 ms | 2.56× |
-| 11 | [Skip-aware prefetch](docs/OPTIMIZATIONS.md#11--skip-aware-prefetch) | Never load a tile that will be skipped | 0.342 ms | 1.01 ms | 1.06× |
-| 12 | [Diagonal-only masking](docs/OPTIMIZATIONS.md#12--diagonal-only-masking) | Mask only the tiles that need it | 0.340 ms | 0.995 ms | 1.01× |
+| 1 | [Tiled](docs/OPTIMIZATIONS.md#1--tiled) | First correct kernel, a thread per row | 3.43¹ | — | — |
+| 2 | [Causal mask](docs/OPTIMIZATIONS.md#2--causal-mask) | Hide future keys | 8.83 | — | —¹ |
+| 3 | [Tile skipping](docs/OPTIMIZATIONS.md#3--tile-skipping) | Skip fully masked tiles | 7.40 | — | 1.19× |
+| 4 | [Multi-head](docs/OPTIMIZATIONS.md#4--multi-head) | All heads in one launch | 7.65 | 18.19 | 0.97× |
+| 5 | [S in registers](docs/OPTIMIZATIONS.md#5--s-in-registers) | Scores stay in registers | 3.07 | 4.60 | 3.95× |
+| 6 | [Warp partitioning](docs/OPTIMIZATIONS.md#6--warp-partitioning) | Two threads per row | 2.72 | 5.11 | 0.90× |
+| 7 | [fp16 storage](docs/OPTIMIZATIONS.md#7--fp16-storage) | Q, K, V in half precision | 2.16 | 3.83 | 1.33× |
+| 8 | [Double buffering](docs/OPTIMIZATIONS.md#8--double-buffering) | Load the next tile early | 1.03 | 2.86 | 1.34× |
+| 9 | [WMMA](docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ) | QKᵀ on tensor cores | 0.831 | 2.73 | 1.05× |
+| 10 | [mma.sync](docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores | 0.351 | 1.07 | 2.56× |
+| 11 | [Skip prefetch](docs/OPTIMIZATIONS.md#11--skip-aware-prefetch) | Never load a skipped tile | 0.342 | 1.01 | 1.06× |
+| 12 | [Diagonal mask](docs/OPTIMIZATIONS.md#12--diagonal-only-masking) | Mask only the diagonal | 0.340 | 0.995 | 1.01× |
 
 ¹ stage 1 has no mask, so its time is non-causal and not comparable with stage 2. Times are Nsight Compute durations
 at locked base clocks; two full runs agreed to within 5%, so steps under that (stages 9, 11 and 12) are close to noise.

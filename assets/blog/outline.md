@@ -202,6 +202,9 @@ Open with the progression chart so the reader knows where it ends.
 - The library (`fa2.flash_attn_func`) vs SDPA, same process (`compare_sdpa.py`): 0.46–0.82× across head dim 32/64/128,
   fp16/bf16, causal or not, N = 1024/4096; faster (1.1–1.5×) only at d = 32, N = 1024, the smallest case. The gap grows
   with head dim.
+- Real model shapes (`model_shapes.py`, fp16): GPT-2 small (B 8, H 12, d 64, N 1k/2k) and Llama-2 7B (H 32, d 128,
+  N 2k/4k): 0.46–0.53× SDPA, 14–17 TFLOPS vs 27–35. Same gap as the small workloads, so it isn't a small-problem
+  artifact.
 - N sweep (`n_sweep.py`, 4 heads, causal): ours vs SDPA 1.8× slower at 4k, 2.0× at 32k; naive 6× slower than ours at
   4k, 278 MB vs 8 MB, out of memory at 32k. *Figure:* the hero's bar panel and `nscaling`.
 - % of peak: tensor-core fp16 for stages 9–12 (stage 12: 31.5% ncu, 35% wall), FP32 for the scalar stages, so the
