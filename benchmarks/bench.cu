@@ -76,8 +76,8 @@ constexpr int smem_bytes() {
     else if constexpr (STAGE == 7) return 2 * (BR * DK + BC * DK + BC * DV);
     else if constexpr (STAGE == 8) return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV);
     else if constexpr (STAGE == 9) return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV) + 4 * BR * BC;
-    // stage 10 (10d): + corr_smem / ell_smem (2 * B_r floats) - pushes 128x32 over 48 KB until 10e drops S_smem
-    else return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV) + 4 * BR * BC + 8 * BR;
+    // stage 10: Q + double-buffered K / V only - S / P stay in registers
+    else return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV);
 }
 
 template <int BR, int BC, int DK, int DV>

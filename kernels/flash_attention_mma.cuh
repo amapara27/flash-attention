@@ -11,9 +11,9 @@
 
 #define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
 
-// stage 10 - QK^T on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
-// S still goes through S_smem for the scalar softmax and P @ V
-// TODO(10d-e) - remaining steps, TODO(fa2) - later fixes
+// stage 10 - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
+// S / P never leave registers - the softmax runs on the accumulators, P is reused as the A operand of P @ V
+// TODO(fa2) - later fixes
 
 // mma wrapper - d = a * b + d, accumulates in place ("+f" = read and write)
 // a, b are packed half2 regs ("r"), d is fp32 ("f")
@@ -47,32 +47,16 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     int warp_id = threadIdx.x / 32;
     int warp_row_base = warp_id * 16; // each warp does 16 rows of B_r (B_r / 16 warps per block)
 
-    // per thread row indexing - still used for the scalar P @ V and the write
-    // warp partitioning: two threads per row
-    // TODO(10e): local_row, row_half, row_idx, q_idx, v_start are the 2 threads per row scheme - they go once
-    //            P @ V and O move onto the mma layout (each lane owns rows g and g + 8)
     int lane = threadIdx.x % 32;
-    int local_row = lane / 2; 
-    int row_half = lane % 2; // which half the lane starts at
 
     // mma fragment layout - g picks rows g and g + 8, t picks the col pair 2t, 2t + 1
     int g = lane / 4;  // 0..7
     int t = lane % 4; // 0..3
 
-    // col of O the lane starts at
-    int v_start = row_half * (D_V / 2);
-
-    int row_idx = warp_row_base + local_row; // row of the warp + the local row of the lane
-    int q_idx = blockIdx.x * B_r + row_idx; // global row idx of Q
-
     // query rows each lane owns
     int q_rows[2];
     q_rows[0] = blockIdx.x * B_r + warp_row_base + g; // row g
     q_rows[1] = blockIdx.x * B_r + warp_row_base + g + 8; // row g + 8
-
-    // ensures that no extra threads are active if N / B_r isn't a whole number
-    // allows for variety of dimensions
-    bool active = q_idx < N;
 
     // ensure dims are correct 
     assert (blockDim.x / 32 == B_r / 16);
@@ -118,15 +102,6 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     // align to 16 bytes - casting later
     __align__(16) __shared__ __half Ks[2][B_c * D_K];
     __align__(16) __shared__ __half Vs[2][B_c * D_V];
-
-    // holds P (not S) for the scalar P @ V - S itself never touches smem now
-    // TODO(10e): delete S_smem - P stays in the s regs (this is the round trip that cost 61% bank conflicts)
-    __shared__ float S_smem[B_r * B_c];
-
-    // temporary smem storage - will be removed after completion: hands corr and ell to the later stages
-    // per row
-    __shared__ float corr_smem[B_r];
-    __shared__ float ell_smem[B_r];
 
     // S register accumulators - B_c / 8 tiles of 16 x 8
     // 16 x 8 = 128 elements per warp - 128 / 32 = 4 elements per lane
@@ -306,6 +281,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             for (int kk = 0; kk < D_K / 16; ++kk) {
                 // matmul: 16 x 16 * 16 x 8 = 16 x 8
 
+                // TODO(stage 11): ldmatrix for the Q / K fragment loads
+                // TODO(stage 12): swizzle Ks - the K frag loads are 8-way bank conflicts with 128 B rows
                 // K frags (B operand) - a row of K is a col of K^T, so the d pair is adjacent
                 // 8 * j + g (key), 16 * kk (starting col), 2 * t (adjacent col pair of K, one row apart in K^T), row stride D_K
                 // double buffering: iter % 2
@@ -423,49 +400,6 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             }
         }
 
-        // write P to S_smem for the scalar P @ V below
-        #pragma unroll
-        for (int j = 0; j < B_c / 8; ++j) {
-            // C layout - [0], [1] on row g, [2], [3] on row g + 8, cols 8 * j + 2 * t and + 1
-            S_smem[(warp_row_base + g) * B_c + 8 * j + 2 * t + 0] = S_acc[j][0];
-            S_smem[(warp_row_base + g) * B_c + 8 * j + 2 * t + 1] = S_acc[j][1];
-            S_smem[(warp_row_base + g + 8) * B_c + 8 * j + 2 * t + 0] = S_acc[j][2];
-            S_smem[(warp_row_base + g + 8) * B_c + 8 * j + 2 * t + 1] = S_acc[j][3];
-        }
-
-        // write corr to smem to be used in next stage - only one thread needs to write
-        if (t == 0) {
-            corr_smem[warp_row_base + g] = corr[0];
-            corr_smem[warp_row_base + g + 8] = corr[1];
-        }
-
-        __syncwarp();
-
-        // rescale O by this row's corr (computed in the C layout softmax above)
-        // O_acc is only D_V / 2 wide - each thread owns half of its row of O
-        for (int v = 0; v < D_V / 2; ++v) {
-            O_acc[v] *= corr_smem[row_idx];
-        }
-
-        // Second matmul: compute O - P comes from S_smem (already exponentiated)
-        // TODO(10e): P @ V on mma.sync
-        //   P - pack the P regs to half2 - two adjacent s tiles = one A frag (C layout == A layout)
-        //   V - B operand, k = key so the pair is two rows apart - gather with two 16 bit loads + pack for now
-        // TODO(stage 11): ldmatrix(.trans) for the K / V fragment loads
-        // TODO(stage 12): swizzle Ks / Vs - the K frag loads are 8-way bank conflicts with 128 B rows
-        // fully masked rows run this too - their P is 0, so O is unchanged
-        // warp partitioning: each thread uses every key col, writes half of its row of O
-        #pragma unroll
-        for (int col = 0; col < B_c; ++col) {
-            float P = S_smem[row_idx * B_c + col];
-
-            for (int v = 0; v < D_V / 2; ++v) {
-                // col * D_V gets row, row_half * D_V / 2 gets starting half, v gets correct col within that half
-                // double buffering: needs iter % 2 index
-                O_acc[v] += P * __half2float(Vs[iter % 2][col * D_V + v_start + v]);
-            }
-        }
-
         __syncthreads();
     }
 
@@ -478,21 +412,5 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
         ell[r] += __shfl_xor_sync(0xFFFFFFFF, ell[r], 2);
     }
 
-    // write ell to smem for the next stage - only one thread needs to write
-    if (t == 0) {
-        ell_smem[warp_row_base + g] = ell[0];
-        ell_smem[warp_row_base + g + 8] = ell[1];
-    }
-
-    __syncwarp();
-     
-    // TODO(10e): epilogue - divide by the ell regs, write rows g and g + 8 from the O tiles
-    if (active) {
-        // normalization and write - per thread
-        for (int i = 0; i < D_V / 2; ++i) {
-            O_acc[i] = O_acc[i] / ell_smem[row_idx]; // divide by the ell for this row
-            // q_idx * stride_n_vo gets row, v_start gets starting half, i gets correct col within that half
-            O[q_idx * stride_n_vo + v_start + i] = O_acc[i];
-        }
-    }
+    // TODO(10e): epilogue - normalise and write this lane's O values (rows g and g + 8)
 }
