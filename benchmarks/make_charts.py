@@ -3,6 +3,7 @@
   progression  best ncu time per stage (1 head and 4 heads)
   stalls       warp latency per stage, split into stall reasons (they sum to the total)
   tiles        tile-sweep heatmaps per stage, each relative to its own best tile
+  nscaling     final kernel vs naive PyTorch vs SDPA across sequence length: time and peak memory (results/n_sweep.csv)
 
 usage: python make_charts.py        (needs matplotlib + numpy)
 Palettes are the dataviz reference palette; categorical and ramp choices were run through its validator.
@@ -46,7 +47,10 @@ STAGES = [   # (summary.csv stage, label)
     ("07_fp16_smem", "7 · fp16 storage"),
     ("08_double_buffering", "8 · Double buffering"),
     ("09_wmma_qk", "9 · Tensor cores (WMMA)"),
+    ("10_mma", "10 · mma.sync, both matmuls"),
+    ("11_skip_prefetch", "11 · Skip-aware prefetch"),
 ]
+FINAL = STAGES[-1][0]
 FOOT = "RTX 3060 Ti · N = 4096, d = 64 · Nsight Compute duration, clocks locked to base · stage 9 = WMMA with the race fixed"
 
 plt.rcParams.update({"font.family": ["Segoe UI", "DejaVu Sans"],   # Segoe on Windows, DejaVu on Linux
@@ -55,8 +59,13 @@ plt.rcParams.update({"font.family": ["Segoe UI", "DejaVu Sans"],   # Segoe on Wi
 
 # ---------------------------------------------------------------- data
 def load():
+    global STAGES, FINAL
     with open(ROOT / "results" / "summary.csv", newline="") as f:
-        return [r for r in csv.DictReader(f) if r["status"] == "PASS"]
+        rows = [r for r in csv.DictReader(f) if r["status"] == "PASS" and r.get("ncu_ms")]
+    have = {r["stage"] for r in rows}
+    STAGES = [s for s in STAGES if s[0] in have]   # only stages with profiler data
+    FINAL = STAGES[-1][0]
+    return rows
 
 
 def best(rows, stage, wl):
@@ -144,7 +153,7 @@ def save(fig, name, theme):
 def progression(rows, theme):
     t = THEMES[theme]
     fig = figure(t, 13, 6.6)
-    a_end, b_end = best(rows, "09_wmma_qk", "A"), best(rows, "09_wmma_qk", "B")
+    a_end, b_end = best(rows, FINAL, "A"), best(rows, FINAL, "B")
     a0, b0 = best(rows, "02_causal_mask", "A"), best(rows, "04_multihead", "B")
     header(fig, t, "Best time per optimisation stage",
            f"Causal attention: {float(a0['ncu_ms']):.2f} → {float(a_end['ncu_ms']):.2f} ms on 1 head "
@@ -285,9 +294,10 @@ def tiles(rows, theme):
 
     stages = STAGES[3:]
     brs, bcs = [16, 32, 64, 128], [16, 32, 64]
-    cols, w, hgt = 3, 0.27, 0.265
+    cols = 4 if len(stages) > 6 else 3
+    w, hgt, dx = (0.2, 0.265, 0.235) if cols == 4 else (0.27, 0.265, 0.31)
     for k, (stage, label) in enumerate(stages):
-        cx, cy = 0.075 + (k % cols) * 0.31, 0.485 - (k // cols) * 0.365
+        cx, cy = 0.075 + (k % cols) * dx, 0.485 - (k // cols) * 0.365
         ax = fig.add_axes([cx, cy, w, hgt])
         ax.set_facecolor(t["surface"])
         ax.set_xlim(-0.5, 2.5)
@@ -338,7 +348,64 @@ def tiles(rows, theme):
     save(fig, "tiles", theme)
 
 
+# ---------------------------------------------------------------- 4. sequence-length scaling
+IMPLS = [("ours_stage11", "This kernel (stage 11)"), ("sdpa_flash", "PyTorch SDPA (FlashAttention-2)"),
+         ("naive_pytorch", "Naive PyTorch (materialises S)")]
+
+
+def nscaling(theme):
+    path = ROOT / "results" / "n_sweep.csv"
+    if not path.exists():
+        return
+    with open(path, newline="") as f:
+        sweep = list(csv.DictReader(f))
+    t = THEMES[theme]
+    fig = figure(t, 13, 6.2)
+    header(fig, t, "Time and memory as the sequence grows",
+           "Causal, 4 heads, d = 64, fp16 inputs; best tile per N for this kernel. Naive attention stores the N × N "
+           "score matrix, so its memory grows with N² until it runs out of the 8 GB.")
+    colors = {k: t["series"][i] for i, (k, _) in enumerate(IMPLS)}
+    legend_row(fig, t, [(colors[k], lab) for k, lab in IMPLS], 0.04, 0.80)
+    Ns = sorted({int(r["N"]) for r in sweep})
+    for p, (col, ylabel, title) in enumerate((("ms", "ms (log)", "Time"), ("peak_mb", "MB (log)", "Peak memory"))):
+        ax = fig.add_axes([0.06 + p * 0.48, 0.13, 0.41, 0.56])
+        ax.set_facecolor(t["surface"])
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        for sp in ("left", "bottom"):
+            ax.spines[sp].set_color(t["axis"])
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.grid(True, which="major", color=t["grid"], linewidth=1)
+        ax.set_axisbelow(True)
+        ax.tick_params(colors=t["muted"], labelsize=9, length=0)
+        ax.set_xticks(Ns, [f"{n // 1024}k" if n >= 1024 else str(n) for n in Ns])
+        ax.minorticks_off()
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.set_title(title, loc="left", fontsize=11.5, fontweight="semibold", color=t["ink"], pad=10)
+        ax.set_ylabel(ylabel, color=t["muted"], fontsize=9)
+        ax.set_xlabel("sequence length N", color=t["muted"], fontsize=9)
+        for k, _ in IMPLS:
+            pts = [(int(r["N"]), float(r[col])) for r in sweep if r["impl"] == k and r["status"] in ("ok", "PASS")
+                   and r[col]]
+            if not pts:
+                continue
+            xs, ys = zip(*sorted(pts))
+            ax.plot(xs, ys, color=colors[k], linewidth=2, marker="o", markersize=5,
+                    markeredgecolor=t["surface"], markeredgewidth=1.5, zorder=3)
+            ax.text(xs[-1] * 1.08, ys[-1], f"{ys[-1]:.3g}", fontsize=9, color=t["ink2"], va="center")
+            oom = sorted(int(r["N"]) for r in sweep if r["impl"] == k and r["status"] == "OOM")
+            if oom:
+                ax.annotate(f"out of memory at N = {oom[0] // 1024}k", (xs[-1], ys[-1]), xytext=(-8, 14),
+                            textcoords="offset points", ha="right", fontsize=9, color=t["ink2"])
+    footer(fig, t, "RTX 3060 Ti · boost clocks, median of 20–50 launches · peak GPU memory "
+                   "(inputs + everything allocated during the call); this kernel allocates only Q/K/V and O")
+    save(fig, "nscaling", theme)
+
+
 if __name__ == "__main__":
+    for theme in THEMES:
+        nscaling(theme)
     rows = load()
     for theme in THEMES:
         progression(rows, theme)
