@@ -508,18 +508,19 @@ fragment loads from shared memory grow with it, and those are what `ldmatrix` an
 <details>
 <summary>At real model sizes (GPT-2 small, Llama-2 7B attention shapes)</summary>
 
-fp16, same method as above. From `results/model_shapes.csv` (`benchmarks/model_shapes.py`).
+fp16, same method as above; ratio is SDPA's time over ours. This kernel runs at 14–17 TFLOPS, SDPA at 27–35. From
+`results/model_shapes.csv` (`benchmarks/model_shapes.py`).
 
-| Model shape | Causal | This kernel | SDPA | SDPA / ours |
-|---|---|---:|---:|---:|
-| GPT-2 small: batch 8, 12 heads, d = 64, N = 1024 | yes | 0.91 ms (14.1 TF) | 0.48 ms (26.7 TF) | 0.53 |
-| GPT-2 small: batch 8, 12 heads, d = 64, N = 1024 | no | 1.56 ms (16.5 TF) | 0.79 ms (32.5 TF) | 0.51 |
-| GPT-2 small: batch 8, 12 heads, d = 64, N = 2048 | yes | 3.27 ms (15.8 TF) | 1.66 ms (31.1 TF) | 0.51 |
-| GPT-2 small: batch 8, 12 heads, d = 64, N = 2048 | no | 6.05 ms (17.0 TF) | 2.99 ms (34.5 TF) | 0.49 |
-| Llama-2 7B: batch 2, 32 heads, d = 128, N = 2048 | yes | 4.56 ms (15.1 TF) | 2.10 ms (32.8 TF) | 0.46 |
-| Llama-2 7B: batch 2, 32 heads, d = 128, N = 2048 | no | 8.16 ms (16.8 TF) | 3.95 ms (34.8 TF) | 0.48 |
-| Llama-2 7B: batch 1, 32 heads, d = 128, N = 4096 | yes | 9.04 ms (15.2 TF) | 4.15 ms (33.1 TF) | 0.46 |
-| Llama-2 7B: batch 1, 32 heads, d = 128, N = 4096 | no | 16.11 ms (17.1 TF) | 7.90 ms (34.8 TF) | 0.49 |
+| Model | Batch × heads | d | N | Causal | Ours (ms) | SDPA (ms) | Ratio |
+|---|---|---:|---:|---|---:|---:|---:|
+| GPT-2 small | 8 × 12 | 64 | 1024 | yes | 0.91 | 0.48 | 0.53 |
+| GPT-2 small | 8 × 12 | 64 | 1024 | no | 1.56 | 0.79 | 0.51 |
+| GPT-2 small | 8 × 12 | 64 | 2048 | yes | 3.27 | 1.66 | 0.51 |
+| GPT-2 small | 8 × 12 | 64 | 2048 | no | 6.05 | 2.99 | 0.49 |
+| Llama-2 7B | 2 × 32 | 128 | 2048 | yes | 4.56 | 2.10 | 0.46 |
+| Llama-2 7B | 2 × 32 | 128 | 2048 | no | 8.16 | 3.95 | 0.48 |
+| Llama-2 7B | 1 × 32 | 128 | 4096 | yes | 9.04 | 4.15 | 0.46 |
+| Llama-2 7B | 1 × 32 | 128 | 4096 | no | 16.11 | 7.90 | 0.49 |
 
 At 12–32 heads the GPU has many more blocks to schedule than on the 4-head ladder workload, and the ratio barely
 moves (0.46–0.53×), so the gap isn't a small-workload artifact.
