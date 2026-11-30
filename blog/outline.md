@@ -132,7 +132,7 @@ Open with the progression chart so the reader knows where it ends.
 - *Profiler:* long-scoreboard 1.27 → 0.055 cycles/inst (−96%), 81% issue-slot use. Also: prefetch before the skip check
   loads every tile (exactly 2× the bytes).
 - *Number:* 2.74 ms (4 heads), 1.02 ms (1 head). *Figure:* the iteration sequence diagram.
-- *This is the final scalar kernel* (`kernels/flash_attention.cuh`).
+- *This is the final scalar kernel* (`kernels/fa2_scalar.cuh`).
 
 ### 4.9 WMMA tensor cores for QKᵀ (stage 9)
 - *Changed:* `QKᵀ` with `wmma::mma_sync` 16×16×16 fragments; K loaded col-major for a free transpose; S stored to smem.

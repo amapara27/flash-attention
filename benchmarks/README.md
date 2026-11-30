@@ -6,8 +6,8 @@ one Nsight Compute metric set, and one methodology. Results, per-stage write-ups
 ## Stages
 
 The stage kernels live in [`../stages/`](../stages), each extracted verbatim from the commit that finished it; the
-index there lists commits, changes and what profiling showed. Stage 10 builds from the live
-[`../kernels/flash_attention_mma.cuh`](../kernels/flash_attention_mma.cuh).
+index there lists commits, changes and what profiling showed. The library version of the final kernel,
+[`../kernels/fa2.cuh`](../kernels/fa2.cuh), is benchmarked through the `fa2` extension (`n_sweep.py`, `compare_sdpa.py`).
 
 ## Methodology
 

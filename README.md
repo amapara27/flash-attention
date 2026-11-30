@@ -3,34 +3,53 @@
 ![CUDA](https://img.shields.io/badge/CUDA-C%2B%2B-76B900?logo=nvidia&logoColor=white)
 ![PTX](https://img.shields.io/badge/PTX-mma.sync-76B900?logo=nvidia&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-reference%20%2B%20verification-EE4C2C?logo=pytorch&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-extension%20%2B%20verification-EE4C2C?logo=pytorch&logoColor=white)
 ![GPU](https://img.shields.io/badge/GPU-RTX%203060%20Ti%20(Ampere%2C%20CC%208.6)-blue)
+[![build](https://github.com/amapara27/flash-attention/actions/workflows/build.yml/badge.svg)](https://github.com/amapara27/flash-attention/actions/workflows/build.yml)
 
-A from-scratch CUDA implementation of the FlashAttention-2 forward pass for **prefill**, built for consumer Ampere
-(RTX 3060 Ti, 8 GB, 38 SMs). No cuBLAS, no cuDNN, no PyTorch in the kernel layer: every kernel is hand-written,
-verified element-wise against fp64 references, and profiled with Nsight Compute.
-
-The repo is the whole derivation, not just the final kernel. A plain attention reference becomes a tiled online-softmax
-reference in PyTorch, then a fused CUDA kernel, then a ladder of optimisation stages. Each stage is kept as the exact code
-that was benchmarked, with what the profiler said about it.
-
-**Where it stands:** the FlashAttention-2 forward is complete. Stage 11 runs both matmuls on tensor cores with
-`mma.sync`, keeps S and P in registers, and never loads a K/V tile it won't use. Through stage 9, causal prefill at
-N = 4096, d = 64 runs in **0.82 ms on 1 head** and **2.66 ms on 4 heads** (10.7× and 6.8× faster than the first causal
-kernel); stages 10 and 11 are verified and waiting on their profiling run.
+The FlashAttention-2 forward pass, written from scratch in CUDA for consumer Ampere (RTX 3060 Ti, 8 GB). Both matmuls
+run on tensor cores through hand-written `mma.sync` PTX, the softmax runs on the accumulator registers, and the
+N × N score matrix never leaves the chip. No cuBLAS, cuDNN or CUTLASS. Every stage of the optimisation is kept,
+verified against fp64 references and profiled with Nsight Compute.
 
 **Contents**
-1. [Attention and FlashAttention](#1-attention-and-flashattention)
-2. [The process](#2-the-process)
-3. [Results](#3-results)
-4. [The final kernel and what's next](#4-the-final-kernel-and-whats-next)
-5. [Repository layout](#5-repository-layout)
-6. [Quick start](#6-quick-start)
-7. [References](#7-references)
+1. [Results](#1-results)
+2. [Attention and FlashAttention](#2-attention-and-flashattention)
+3. [How this kernel works](#3-how-this-kernel-works)
+4. [The process](#4-the-process)
+5. [Correctness](#5-correctness)
+6. [Use it](#6-use-it)
+7. [Quick start](#7-quick-start)
+8. [Repository layout](#8-repository-layout)
+9. [What's next](#9-whats-next)
+10. [References](#10-references)
 
 ---
 
-## 1. Attention and FlashAttention
+## 1. Results
+
+Causal attention, fp16, d = 64, RTX 3060 Ti, all in one process with the order rotated between rounds
+(`benchmarks/n_sweep.py`):
+
+| N = 4096, B = 1, H = 4 | time | TFLOPS | GPU memory | max error vs fp64 |
+|---|---:|---:|---:|---:|
+| Naive PyTorch (materialises S) | 4.35 ms | 2.0 | 278 MB | 1.3e-3 |
+| **This kernel** | **0.72 ms** | **12.0** | **8 MB** | **8.5e-4** |
+| PyTorch SDPA, FlashAttention-2 backend | 0.40 ms | 21.6 | 8 MB | 8.5e-4 |
+
+- **6× faster than naive attention, with 35× less memory.** Naive attention runs out of the 8 GB as N grows; this
+  kernel only ever holds Q, K, V and O (`benchmarks/charts/nscaling_*.png`).
+- **The same accuracy as PyTorch's FlashAttention-2**, against the same fp64 reference.
+- **Slower than PyTorch's FlashAttention-2: 0.46–0.98× its speed** across head dims, dtypes and lengths
+  (`benchmarks/compare_sdpa.py`). The gap is shared-memory bank conflicts in the fragment loads, which `ldmatrix` and
+  swizzled layouts remove ([what's next](#9-whats-next)).
+- **10.7× faster than the first causal kernel** on one head through stage 9 (8.82 → 0.82 ms); stages 10–11 are being
+  re-profiled.
+
+Charts for the progression, stall breakdown, tile sweep and sequence-length scaling are in
+[`benchmarks/charts/`](benchmarks/charts); full write-ups in [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+
+## 2. Attention and FlashAttention
 
 ### Attention
 
@@ -40,51 +59,55 @@ $$
 S = \frac{QK^\top}{\sqrt{d}}, \qquad P = \mathrm{softmax}_{\text{row}}(S), \qquad O = PV
 $$
 
-The math per element is tiny; the problem is the middle. S and P are N × N. At N = 4096 that's 16.8 M values (64 MB in
-fp32) per head, written to DRAM and read back. A naive implementation is limited by memory traffic, not FLOPs.
-
-*Prefill* means attention over a full sequence at once (all N queries against all N keys), as when a model processes a
-prompt. Single-token decode is a different, latency-bound problem and isn't covered here.
+S and P are N × N: at N = 4096 that's 64 MB per head in fp32, written to DRAM and read back, for very little math.
+*Prefill* means attention over a full sequence at once, as when a model processes a prompt; single-token decode is a
+different, latency-bound problem and isn't covered here.
 
 ### FlashAttention: never materialise S
 
-FlashAttention tiles Q, K and V so a block of S lives on-chip for a moment, is consumed into O, and is discarded. That
-needs softmax to be computable one tile of columns at a time, which is what **online softmax** does. For each query row
-it keeps a running max $m$, a running sum $\ell$ and an unnormalised output $O_{acc}$, and on each K/V tile $j$:
+FlashAttention tiles Q, K and V so a block of S lives on-chip for a moment, is folded into O and discarded. That works
+because softmax can be computed one tile of columns at a time (**online softmax**): each row keeps a running max $m$,
+a running sum $\ell$ and an unnormalised $O_{acc}$, and on every K/V tile
 
 $$
 \begin{aligned}
 m_{\text{new}} &= \max\big(m,\ \mathrm{rowmax}(S_j)\big) \\
 \ell &\leftarrow e^{\,m - m_{\text{new}}}\,\ell + \textstyle\sum_k e^{\,S_{jk} - m_{\text{new}}} \\
-O_{acc} &\leftarrow e^{\,m - m_{\text{new}}}\,O_{acc} + e^{\,S_j - m_{\text{new}}}\,V_j \\
-m &\leftarrow m_{\text{new}}
+O_{acc} &\leftarrow e^{\,m - m_{\text{new}}}\,O_{acc} + e^{\,S_j - m_{\text{new}}}\,V_j
 \end{aligned}
 \qquad\qquad O = O_{acc} / \ell
 $$
 
-The factor $e^{\,m - m_{\text{new}}}$ re-bases every earlier term onto the new max in one multiply. That recurrence is
-[`reference/flash_attention.py`](reference/flash_attention.py), and every kernel here implements it.
+The factor $e^{\,m - m_{\text{new}}}$ re-bases every earlier term onto the new max in one multiply
+([`reference/flash_attention.py`](reference/flash_attention.py)).
 
-**FlashAttention-2** keeps the recurrence and changes the work split: each thread block (and inside it, each warp) owns
-a set of *query rows* and streams all of K/V past them ("split-Q"). Warps never have to combine partial results, so
-there's no inter-warp reduction through shared memory. FA2 also cuts non-matmul FLOPs by deferring the divide by ℓ to
-the end.
+### FlashAttention-2
 
-### How this kernel maps it onto the GPU
+FlashAttention-2 keeps the recurrence and changes the work split: each warp owns a set of query rows and streams
+all of K/V past them ("split-Q"), so warps never combine partial results, and the divide by $\ell$ happens once at the
+end.
 
-The final kernel (stage 11), with the memory level each piece lives in:
+## 3. How this kernel works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/dataflow_dark.svg">
   <img alt="Q, K and V come from global memory into shared memory (K and V via cp.async), fragments feed mma.sync for S = QKᵀ on tensor cores, the online softmax runs in registers, a second mma.sync computes O += P·V with P straight from registers, the loop repeats for the next K/V tile, and O is divided by ℓ and written to global memory once." src="docs/diagrams/dataflow_light.svg">
 </picture>
 
-Q and O cross the chip boundary once per block, K and V once per tile, and S and P never leave the chip.
+- **`mma.sync.m16n8k16`, not WMMA.** Its register layout is documented: lane `L` owns rows `L/4` and `L/4 + 8`,
+  columns `2(L%4)` and `+1`. So the masking, the row max (two `__shfl_xor_sync` steps inside a quad) and the
+  exponentials run on the accumulators directly.
+- **P never moves.** The accumulator layout of two adjacent 16×8 S tiles is exactly the A-operand layout of one 16×16
+  P slice, so P is packed to fp16 in place and fed to the second `mma.sync`.
+- **`cp.async` double buffering.** Tile i+1 loads while tile i computes, and causal blocks stop at the diagonal, so
+  masked tiles are never loaded.
+- **ℓ stays a per-lane partial sum** until one reduction in the epilogue; every lane in a quad applies the same
+  rescale, so the partials stay consistent.
 
+[`learning/mma_layout.cu`](learning/mma_layout.cu) pins the fragment layout down against a CPU reference before the
+kernel uses it.
 
----
-
-## 2. The process
+## 4. The process
 
 ### Method
 
@@ -99,215 +122,169 @@ profiled:
 1. **Reference first.** The PyTorch tiled reference is verified against a manual attention *and* PyTorch SDPA before
    any CUDA exists. It can emit `(m, ℓ, O_acc, corr, rowsum)` per tile, so a kernel mismatch points at one iteration.
 2. **Grow the scale.** 8 × 4 × 6 (checkable by hand) → N = 517 (ragged tiles, d_k ≠ d_v) → 4096 → batched multi-head.
-   Adversarial cases scale some key rows ×25, so the running max actually changes mid-sequence and the rescale path runs.
-3. **Separate rounding from bugs.** fp16 stages are compared against a reference built from the *same fp16-rounded
-   inputs* (tolerance 1e-4). Input rounding alone costs about 1e-3 against true fp32.
+3. **Separate rounding from bugs.** fp16 stages compare against a reference built from the *same fp16-rounded inputs*.
+   From stage 10, P is also rounded to fp16 for the second `mma.sync` (as in FA2); that alone costs up to 2.8e-4, and
+   the tolerance is twice the measured cost, per fixture, rather than a guess.
 4. **Profile with a fixed method.** Clocks locked to base, caches flushed, the same 69 Nsight Compute metrics for every
-   config, the median of 5 launches, and every claim cross-checked against the SASS.
+   configuration, the median of 5 launches, and every claim cross-checked against the SASS.
 
 ### The ladder
 
-Each stage fixed what the previous profile pointed at, and several problems were only fixed stages later:
+Each stage fixed what the previous profile pointed at. Every stage is kept as the exact code that was benchmarked
+([`stages/`](stages)), so `diff stages/04_multihead/kernel.cuh stages/05_s_registers/kernel.cuh` shows one
+optimisation.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ladder_dark.svg">
-  <img alt="The ten stages in order with their best times: 1 tiled 3.42 ms non-causal, 2 causal mask 8.82 ms (slower), 3 tile skipping 7.39 ms, 4 multi-head 18.20 ms on 4 heads, 5 S in registers 4.55 ms (4.00×), 6 warp partitioning 5.26 ms (slower), 7 fp16 storage 3.80 ms, 8 double buffering 2.74 ms, 9 WMMA QKᵀ 2.66 ms, 10 mma.sync (both matmuls on tensor cores), 11 skip-aware prefetch (the final FA2 kernel), then 12 ldmatrix and 13 swizzled shared memory as work in progress." src="docs/diagrams/ladder_light.svg">
+  <img alt="The stages in order with their best times: 1 tiled 3.42 ms non-causal, 2 causal mask 8.82 ms (slower), 3 tile skipping 7.39 ms, 4 multi-head 18.20 ms on 4 heads, 5 S in registers 4.55 ms (4.00×), 6 warp partitioning 5.26 ms (slower), 7 fp16 storage 3.80 ms, 8 double buffering 2.74 ms, 9 WMMA QKᵀ 2.66 ms, 10 mma.sync (both matmuls on tensor cores), 11 skip-aware prefetch (the final FA2 kernel), then 12 ldmatrix and 13 swizzled shared memory as work in progress." src="docs/diagrams/ladder_light.svg">
 </picture>
 
-Best tile per stage: 1 head through stage 3, 4 heads from stage 4; × is the speedup over the stage before. Red stages
-got *slower*; stage 5's unroll also fixed the Q re-reads stage 2 introduced. Dashed stages (12–13) are work in
-progress.
+| # | Stage | What changed | 1 head | 4 heads | What the profiler said |
+|---|---|---|---:|---:|---|
+| 1 | Tiled | Online softmax, one thread per row, fp32 | 3.42¹ | — | 8% occupancy, `S[]` in local memory |
+| 2 | Causal mask | Per-element mask, NaN-safe | 8.82 | — | 2.6× slower, not from the mask: Q re-read per key |
+| 3 | Tile skipping | Skip tiles above the diagonal | 7.39 | — | Half the work, 0% faster: the last block needs every tile |
+| 4 | Multi-head | Grid over `[B, N, H, D]` | 7.64 | 18.20 | 14.1 of 20.4 cycles/inst waiting on shared memory |
+| 5 | S in registers | Compile-time bounds, full unroll | 3.05 | 4.55 | **4×**; unrolling also put Q back in registers |
+| 6 | Warp partitioning | Two threads per row | 2.70 | 5.26 | Occupancy doubled, slower: 2-way bank conflicts |
+| 7 | fp16 storage | `__half` Q/K/V, fp32 math, `exp2f` | 2.16 | 3.80 | Conflicts 53% → 16% (64 B half-rows) |
+| 8 | Double buffering | `cp.async` K/V prefetch | 1.02 | 2.74 | Long-scoreboard stalls −96% |
+| 9 | WMMA | `QKᵀ` on tensor cores | 0.82 | 2.66 | 3%: P·V still scalar, S round-trips smem |
+| 10 | mma.sync | Both matmuls on `mma.sync`, S / P in registers | ² | ² | |
+| 11 | Skip-aware prefetch | Masked tiles never loaded | ² | ² | |
 
-| # | Stage | What changed | Kernel |
-|---|---|---|---|
-| 1 | Tiled | Tiled FA2 forward with online softmax, one thread per row | [`stages/01_tiled`](stages/01_tiled/kernel.cuh) |
-| 2 | Causal mask | Per-element mask; fully masked rows never produce NaN | [`stages/02_causal_mask`](stages/02_causal_mask/kernel.cuh) |
-| 3 | Tile skipping | Whole K/V tiles above the diagonal skipped (block-uniform, no divergence) | [`stages/03_tile_skipping`](stages/03_tile_skipping/kernel.cuh) |
-| 4 | Multi-head | Grid `y` / `z` = head / batch over `[B, N, H, D]` | [`stages/04_multihead`](stages/04_multihead/kernel.cuh) |
-| 5 | S in registers | Compile-time bounds + full unroll, no local memory | [`stages/05_s_registers`](stages/05_s_registers/kernel.cuh) |
-| 6 | Warp partitioning | Two threads per row, partial dot products combined with `__shfl_xor_sync` | [`stages/06_warp_partitioning`](stages/06_warp_partitioning/kernel.cuh) |
-| 7 | fp16 storage | `__half` Q/K/V, fp32 accumulation, `exp2f` with log₂e folded into the scale | [`stages/07_fp16_smem`](stages/07_fp16_smem/kernel.cuh) |
-| 8 | Double buffering | `cp.async` prefetch of tile i+1 while tile i computes | [`stages/08_double_buffering`](stages/08_double_buffering/kernel.cuh) |
-| 9 | WMMA | `QKᵀ` on tensor cores with 16×16×16 WMMA fragments | [`stages/09_wmma_qk`](stages/09_wmma_qk/kernel.cuh) |
-| 10 | mma.sync | Both matmuls on `mma.sync` PTX; softmax on the accumulators, S and P never leave registers | [`stages/10_mma`](stages/10_mma/kernel.cuh) |
-| 11 | Skip-aware prefetch | Causal blocks stop at their last unmasked tile, so masked tiles are never loaded | [`stages/11_skip_prefetch`](stages/11_skip_prefetch/kernel.cuh) |
+ms, Nsight Compute duration with clocks locked to base, causal, N = 4096, d = 64, best tile per stage.
+¹ non-causal. ² being re-profiled with the rest of the ladder. Commits and details per stage:
+[`stages/README.md`](stages/README.md).
 
-Every stage is extracted verbatim from the commit that finished it, so `diff stages/0N… stages/0N+1…` shows exactly
-one optimisation. Per-stage commits and profiler numbers: [`stages/README.md`](stages/README.md).
+<details>
+<summary>What the profiling showed, in more detail</summary>
 
----
-
-## 3. Results
-
-Every stage re-extracted and benchmarked with one harness, one metric set and one methodology, across a
-B_r × B_c ∈ {16, 32, 64, 128} × {16, 32, 64} sweep, and every configuration checked against an fp64 reference first.
-
-| # | Stage | 1 head | 4 heads | Speedup (4 heads) |
-|---|---|---|---|---|
-| 2 | Causal masking | 8.82 ms (6.53) | — | — |
-| 3 | + tile skipping | 7.39 ms (5.63) | — | — |
-| 4 | + batched multi-head | 7.64 ms (5.80) | 18.20 ms (13.14) | baseline |
-| 5 | `S` in registers | 3.05 ms (2.46) | 4.55 ms (3.40) | **4.00×** |
-| 6 | Warp partitioning | 2.70 ms (2.11) | 5.26 ms (3.99) | 0.86× |
-| 7 | fp16 storage | 2.16 ms (1.37) | 3.80 ms (2.86) | 1.38× |
-| 8 | `cp.async` double buffering | 1.02 ms (0.77) | 2.74 ms (2.12) | **1.39×** |
-| 9 | WMMA tensor cores for `QKᵀ` | **0.82 ms (0.58)** | **2.66 ms (1.88)** | 1.03× |
-
-Nsight Compute duration at base clocks; boost-clock wall time in brackets. Stage 1 (non-causal only) runs 3.42 ms (2.68).
-Stages 10–11 will be added after their profiling run.
-
-Charts for the progression, the stall breakdown per stage and the tile sweep are in
-[`benchmarks/charts/`](benchmarks/charts) (light and dark), generated by `benchmarks/make_charts.py`.
-
-### What the profiling showed
-
-- **It's never memory-bound.** Peak DRAM utilisation across all 165 profiled configurations is **2.8%**. FlashAttention
+- **It's never memory-bound.** Peak DRAM utilisation across all profiled configurations is under 3%. FlashAttention
   removes the HBM bottleneck by design, so every bottleneck here is on-chip: bank conflicts, latency, issue rate.
 - **The causal mask cost 2.6×, and the mask wasn't why.** The causal build got 94 registers instead of 156, so nvcc
-  stopped keeping each thread's Q row resident and re-read it from shared memory for every key: 512 extra loads per warp
-  per tile, 8-way conflicted.
-- **Halving the work saved 0%.** At 128×32 there are 32 blocks on 38 SMs and the last block needs every tile; the kernel
-  ends when its slowest block does. Causal speedups come from many small blocks.
-- **The biggest win (4×) was mostly a side effect.** Compile-time loop bounds moved `S` out of local memory as intended,
-  and full unrolling also brought Q back into registers. Shared-memory stalls fell 12.9 cycles/inst; local-memory
-  stalls 0.9.
-- **Doubling occupancy made it slower.** Two threads per row put their K/V reads 128 B apart, one full lap of the
-  banks, turning free broadcasts into 2-way conflicts (17% → 53%).
-- **fp16 helped through the bank layout, not bandwidth.** 64 B half-rows land 16 banks apart: conflicts 53% → 16%,
-  issue-slot use 33% → 72%.
+  re-read each thread's Q row from shared memory for every key: 512 extra loads per warp per tile, 8-way conflicted.
+- **Halving the work saved 0%.** At 128×32 there are 32 blocks on 38 SMs and the last block needs every tile.
+- **The biggest win (4×) was mostly a side effect.** Compile-time bounds moved `S` out of local memory, and full
+  unrolling brought Q back into registers. Shared-memory stalls fell 12.9 cycles/inst; local-memory stalls 0.9.
+- **Doubling occupancy made it slower.** Two threads per row put their reads 128 B apart, one lap of the banks.
+- **fp16 helped through the bank layout, not bandwidth.** 64 B half-rows land 16 banks apart.
 - **Double buffering hid global latency almost completely.** Long-scoreboard stalls −96%, issue-slot use 81%.
-- **Tensor cores halved the FMAs and bought 3%.** `QKᵀ` uses 3.6% of tensor-pipe capacity; scalar P·V and the round trip
-  of S through shared memory dominate. That's what stage 10 removes.
-- **Profiling caught a race.** The first WMMA kernel produced wrong output whenever a block had more than one warp;
-  `compute-sanitizer --tool racecheck` confirmed a missing end-of-loop barrier: a fast warp's `cp.async` overwrote K/V a slow warp was still reading.
+- **Tensor cores halved the FMAs and bought 3%** in stage 9, because P·V stayed scalar and S round-tripped through
+  shared memory. Stage 10 removes both.
+- **Profiling caught a race.** The first WMMA kernel was wrong whenever a block had more than one warp;
+  `compute-sanitizer --tool racecheck` confirmed a missing end-of-loop barrier.
 
-### Tile size
+</details>
 
-The best tile shrinks as the kernel improves: once per-tile work is cheap, more blocks (better causal load balance)
-matter more. B_c = 64 is never competitive after stage 5 because of register pressure.
+## 5. Correctness
 
-### Correctness
+Every stage × workload × tile is checked against fp64 CPU references (370 checks, all passing), and the library is
+tested across every head dim, dtype, tile and shape against fp64 references from the same 16-bit inputs (84 cases).
 
-370 checks across all stages and tiles against fp64 CPU references, all passing. Through stage 9 the worst error is
-8.4e-7 on the perf shapes and 2.6e-5 on the adversarial ragged batch; fp16 input rounding alone accounts for ~1e-3
-against fp32.
+- **Adversarial cases.** Key rows scaled ×25 so the running max moves mid-sequence; ragged N with d_k ≠ d_v; batched,
+  multi-head; fully masked rows.
+- **The same accuracy as PyTorch.** Against an fp64 reference, this kernel and SDPA's FlashAttention-2 agree to within
+  rounding in every configuration (`results/sdpa_compare.csv`). bf16 is about 8× looser than fp16 for both, as its 3
+  fewer mantissa bits predict.
 
-Stages 10–11 round P to fp16 for the tensor-core P·V, as FA2 does, which costs up to 2.8e-4 on its own. Their
-tolerance is twice that cost, measured per fixture against a reference that rounds P the same way; their worst error is
-2.8e-4.
+<details>
+<summary>Precision per stage</summary>
 
-Full write-ups, per-stage tables and tile sweeps: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+| Stages | Inputs | Max error vs its reference | vs true fp32 |
+|---|---|---:|---:|
+| 1–6 | fp32 | ≤ 6.0e-7 | ≤ 6.0e-7 |
+| 7–9 | fp16 | ≤ 8.4e-7 | ~1.0e-3 (input rounding) |
+| 10–11 | fp16, fp16 P | ≤ 2.8e-4 | ~1.0e-3 |
 
----
+From `benchmarks/results/precision.csv` (`make analysis`).
 
-## 4. The final kernel and what's next
+</details>
 
-### Stage 10: both matmuls on `mma.sync`
+## 6. Use it
 
-WMMA fragments are opaque: NVIDIA doesn't document which lane holds which element, so stage 9 had to store S to shared
-memory before it could take a row max. `mma.sync.m16n8k16` is the PTX underneath WMMA, and its register layout *is*
-documented. Lane `L` owns rows `L/4` and `L/4 + 8`, columns `2(L%4)` and `+1`. That allows the softmax to run on the
-accumulators directly. A row is spread over the 4 lanes of a quad, so the row max takes two `__shfl_xor_sync` steps,
-and ℓ stays a per-lane partial sum until one reduction at the end.
+```bash
+make ext                     # builds kernels/fa2.cuh into the fa2 PyTorch extension (sm_86 by default)
+```
 
-The accumulator (C) layout of two adjacent 16×8 S tiles is exactly the A-operand layout of one 16×16 P slice. So P is
-packed to fp16 in place and feeds the second `mma.sync` without moving between lanes, and S and P never reach shared
-memory. V has to be gathered into the B layout with two 16-bit loads per register, because its key pairs sit a row
-apart.
+```python
+import torch, fa2
 
-[`learning/mma_layout.cu`](learning/mma_layout.cu) is a one-warp test that pins the layout down against a CPU reference
-before it's used in the kernel.
+q, k, v = (torch.randn(2, 4096, 8, 64, device="cuda", dtype=torch.float16) for _ in range(3))
+o = fa2.flash_attn_func(q, k, v, causal=True)          # [B, N, H, D] in, same shape and dtype out
+```
 
-### Stage 11: skip-aware prefetch
+Same layout and arguments as the official `flash_attn.flash_attn_func`: fp16 or bf16, head dim 32 / 64 / 128, any
+batch, sequence length and head count, causal or not, optional `softmax_scale`. Forward only: no dropout, no
+grouped-query attention, no backward pass. `fa2.tiles(d)` lists the compiled tiles; the defaults were picked by
+geometric-mean speed across the comparison grid.
 
-Through stage 10, the double-buffered loop prefetched tile i+1 before checking whether it would be skipped, so causal
-blocks loaded every K/V tile: exactly 2× the necessary `cp.async` bytes. Masked tiles are always a suffix of the loop,
-because the keys only grow, so stage 11 stops the loop at the block's last unmasked tile, as FA2 does. Masked tiles are
-never loaded, and the output is bit-identical to stage 10.
+## 7. Quick start
 
-### Status
+```bash
+make fixtures        # PyTorch test cases -> fp64 CPU references
+make test            # 84 pytest cases: head dim x dtype x causal x shape, every tile
+make gate            # every optimisation stage x workload x tile
+make compare sweep   # this kernel vs SDPA vs naive PyTorch
+make all             # everything above, plus Nsight Compute on every config and all charts (~3-4 h)
+```
 
-- [x] Tiled online-softmax forward, causal masking, tile skipping, batched multi-head
-- [x] fp16 tile storage with fp32 accumulation, `cp.async` double buffering
-- [x] Nsight Compute profiling of stages 1–9
-- [x] Tensor-core `QKᵀ` (WMMA prototype, then `mma.sync`)
-- [x] Softmax on the accumulators; `P·V` on tensor cores; S and P never in shared memory
-- [x] Skip-aware prefetch
-- [ ] Profiling stages 10–11
-- [ ] Comparison against PyTorch SDPA's FlashAttention-2 backend (`benchmarks/sdpa_baseline.py`)
+<details>
+<summary>Requirements and measurement details</summary>
 
-### Future optimisations (stages 12–13, work in progress)
+**Requirements:** an sm_80+ GPU (`TORCH_CUDA_ARCH_LIST` / `CUDA_ARCH` for others; the default is sm_86), CUDA 12.x,
+Python 3 with PyTorch, NumPy and matplotlib, [uv](https://docs.astral.sh/uv/), and Nsight Compute for profiling.
+Profiling needs GPU performance-counter access (under WSL2: NVIDIA Control Panel → Developer → Manage GPU Performance
+Counters → all users).
 
-- **Stage 12: `ldmatrix` / `ldmatrix.trans`.** One instruction loads a whole fragment from shared memory, in place of 4–8 scalar
-  loads per lane. `.trans` transposes V in hardware, replacing the 16-bit gather.
-- **Stage 13: swizzled shared-memory layouts.** With 128 B rows, the K fragment loads are 8-way bank conflicts and the V gather
-  conflicts across rows. XOR-swizzling the `cp.async` store addresses and the fragment load addresses together removes
-  them.
-- **`cp.async` for the Q tile.** Q is still loaded synchronously once per block, a small fixed cost.
+**How things are measured:**
+- **Profiler numbers** (the ladder): Nsight Compute, clocks locked to base, caches flushed, the same 69 metrics for
+  every configuration, 1 warmup + 5 profiled launches, median.
+- **Wall times**: CUDA events at boost clocks, 3 separate processes × median of 50 launches, median of the three.
+- **Library comparisons**: one process, the same tensors, implementations alternated between rounds.
+- **Environment**: every `make all` writes `results/env.json` with the GPU, driver, CUDA and PyTorch versions, the git
+  commit (and whether the tree was dirty), a SHA-256 of every binary and of the extension, and the SM clock and
+  temperature range sampled once a second during the run. It also records whether the SM clock could be locked for
+  wall timings (that needs administrator rights, which a WSL user shell doesn't have).
 
-## 5. Repository layout
+The CI job compiles every stage, the layout test and every extension instantiation; hosted runners have no GPU, so
+the tests run locally.
+
+</details>
+
+## 8. Repository layout
 
 ```
 .
-├── reference/                  # PyTorch: ground truth and the tiled recurrence
-│   ├── attention.py            #   S = QKᵀ·scale, P = softmax(S), O = PV (+ causal)
-│   ├── flash_attention.py      #   the (m, ℓ, O_acc) recurrence the kernels implement, with per-tile trace
-│   ├── cases.py                #   hand-sized, adversarial, ragged, batched and fp16 test cases
-│   ├── check.py                #   tiled reference vs manual attention vs SDPA
-│   ├── dump_trace.py           #   .npz traces + .f32 fixtures for the CUDA harness
-│   └── attention.ipynb         #   single- and multi-head exploration
-├── stages/                     # every optimisation stage, verbatim from its commit
-│   ├── README.md               #   index: commit, change, what profiling showed
-│   └── 01_tiled … 11_skip_prefetch/kernel.cuh
-├── kernels/                    # the two endpoints
-│   ├── flash_attention.cuh     #   finished scalar FA2 (stage 8): fp16, cp.async double buffering
-│   └── flash_attention_mma.cuh #   final FA2 (stage 11): mma.sync tensor cores, S / P in registers
-├── learning/
-│   └── mma_layout.cu           # one-warp m16n8k16 fragment-layout test
-├── docs/diagrams/              # README diagrams (make_diagrams.py -> light + dark SVGs)
-├── benchmarks/                 # one harness for every stage: gate, profile, time, charts
-│   ├── README.md               #   method and how to reproduce
+├── kernels/                    # the three milestones
+│   ├── fa2_scalar.cuh          #   scalar FA2 (stage 8): fp16 storage, cp.async double buffering
+│   ├── fa2_mma.cuh             #   tensor-core FA2 as profiled (stage 11): mma.sync, S / P in registers
+│   └── fa2.cuh                 #   final, general: runtime H, d = 32 / 64 / 128, fp16 / bf16
+├── stages/                     # every optimisation stage, extracted from the commit that finished it
+├── python/                     # fa2 PyTorch extension: tile dispatch + binding around kernels/fa2.cuh
+├── tests/                      # pytest suite for the extension
+├── reference/                  # PyTorch ground truth and the tiled recurrence, with per-tile traces
+├── learning/mma_layout.cu      # one-warp m16n8k16 fragment-layout test
+├── benchmarks/                 # one harness for every stage: gate, profile, time, compare, charts
 │   ├── RESULTS.md              #   full results and per-stage write-ups
-│   ├── charts/                 #   result charts (light and dark)
-│   └── results/                #   correctness.csv, summary.csv, timing.csv
-└── blog/
-    └── outline.md              # outline for the write-up
+│   ├── charts/                 #   light and dark charts
+│   └── results/                #   correctness, summary, timing, comparison and environment records
+├── docs/diagrams/              # README diagrams (make_diagrams.py)
+├── blog/outline.md             # outline for the write-up
+└── Makefile                    # make help
 ```
 
----
+## 9. What's next
 
-## 6. Quick start
+The remaining gap to PyTorch's FlashAttention-2 is in how fragments come out of shared memory:
 
-**Requirements:** an sm_86 GPU (change `-arch` in `benchmarks/build_all.sh` for others), CUDA 12.x, Python 3 with
-PyTorch and NumPy for the fixtures, matplotlib for the charts, and Nsight Compute for profiling.
+- **Stage 12: `ldmatrix` / `ldmatrix.trans`** (in progress). One instruction loads a whole fragment, in place of 4–8
+  scalar loads per lane, and `.trans` transposes V in hardware, replacing today's 16-bit gather.
+- **Stage 13: swizzled shared memory** (in progress). With 128 B rows the K fragment loads are 8-way bank conflicts.
+  XOR-swizzling the `cp.async` stores and the fragment loads together removes them.
+- **`cp.async` for the Q tile**, a small fixed cost per block.
 
-```bash
-# 1. fixtures: PyTorch test cases -> matrices/, then fp64 CPU references -> benchmarks/fixtures/
-(cd reference && python dump_trace.py)      # run from reference/: it writes ../matrices and traces/
-bash benchmarks/make_fixtures.sh
-
-# 2. build one binary per stage (stage 11 = the final mma.sync kernel)
-cd benchmarks
-bash build_all.sh                           # every stage, ~10 min; or a subset: bash build_all.sh 8 11
-
-# 3. correctness gate: every workload × tile -> results/correctness.csv
-python run_gate.py                          # or one stage: python run_gate.py 11
-
-# 4. run one configuration by hand (modes: check | profile | time)
-./bin/bench_s11 --fixture fixtures/batch4_4096 --causal 1 --br 64 --bc 16 --mode time
-
-# 5. profile every passing config, summarise, redraw the charts
-python run_ncu.py && python summarize.py && python make_charts.py
-```
-
-Each run prints one CSV line: stage, shape, tile, max error against the fp64 reference, PASS / FAIL, and wall time.
-Profiling needs access to GPU performance counters (run as administrator / root, or enable access for all users in the
-NVIDIA driver settings). To see what any stage changed, diff it against the one before:
-`diff stages/04_multihead/kernel.cuh stages/05_s_registers/kernel.cuh`.
-
----
-
-## 7. References
+## 10. References
 
 **Papers**
 - Dao, Fu, Ermon, Rudra, Ré. [*FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*](https://arxiv.org/abs/2205.14135) (2022)

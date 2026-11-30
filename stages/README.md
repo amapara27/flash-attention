@@ -31,6 +31,6 @@ Full write-ups with profiler data: [`benchmarks/RESULTS.md`](../benchmarks/RESUL
 one warp per block the next tile's `cp.async` overwrote K/V that slower warps were still reading. Profiling surfaced the
 wrong output and `compute-sanitizer --tool racecheck` confirmed it. Only the fixed `9f657c5` is benchmarked.
 
-The two kernels in [`kernels/`](../kernels) are the endpoints: `flash_attention.cuh` is the finished scalar kernel
-(stage 8, with tidied comments) and `flash_attention_mma.cuh` is the final tensor-core FA2 kernel (stage 11, with
-notes on future optimisations).
+[`kernels/`](../kernels) holds the three milestones: `fa2_scalar.cuh` is the finished scalar kernel (stage 8, with
+tidied comments), `fa2_mma.cuh` is the tensor-core kernel as profiled (stage 11), and `fa2.cuh` is the final
+general version behind the `fa2` Python package (runtime H, d = 32 / 64 / 128, fp16 and bf16).
