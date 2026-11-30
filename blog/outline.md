@@ -10,8 +10,9 @@ of the best moments in this project are predictions that were wrong.
 → *one headline number* → *what it left on the table*. Keep full tables out of the post and link to
 `benchmarks/RESULTS.md`.
 
-**Assets in the repo:** `benchmarks/charts/{progression,stalls,tiles}_{light,dark}.png`, the mermaid diagrams in the
-README, `stages/*/kernel.cuh` for snippets (diff neighbouring stages to find them), `benchmarks/results/summary.csv`.
+**Assets in the repo:** `benchmarks/charts/{progression,stalls,tiles}_{light,dark}.png` (regenerate after the stage 10–11
+profile), the SVG diagrams in `docs/diagrams/` (dataflow, verification, ladder), `stages/*/kernel.cuh` for snippets
+(diff neighbouring stages to find them), `benchmarks/results/{summary,correctness}.csv`.
 
 ---
 
@@ -49,7 +50,7 @@ README, `stages/*/kernel.cuh` for snippets (diff neighbouring stages to find the
 4. How it maps onto a GPU: HBM → shared memory → registers.
 
 *Snippet:* the loop body of `reference/flash_attention.py` (the m_new / corr / ell / O_acc lines).
-*Figure:* the memory-hierarchy mermaid diagram (README §1).
+*Figure:* the dataflow diagram (`docs/diagrams/dataflow`).
 *Figure (new measurement):* scaling with N, for the **final kernel only**: N = 512 → ~16k, time and peak memory,
 next to naive PyTorch attention until it runs out of the 8 GB. This shows the memory argument instead of stating it.
 
@@ -64,7 +65,7 @@ next to naive PyTorch attention until it runs out of the 8 GB. This shows the me
 - **Measurement:** one harness for every stage, clocks locked, caches flushed, 69 Nsight Compute metrics, median of 5;
   every stage re-extracted from its commit and re-run with the same method.
 
-*Figure:* the verification-pipeline mermaid diagram (README §2).
+*Figure:* the verification-pipeline diagram (`docs/diagrams/verification`).
 *Sidebar: reading a profile.* One paragraph each: short scoreboard (waiting on smem), long scoreboard (waiting on
 global/local memory), MIO throttle (smem queue full), issue-slot utilisation (is the SM busy). Every later claim uses
 these.
@@ -140,16 +141,40 @@ Open with the progression chart so the reader knows where it ends.
 - *Profiler:* FFMAs halved, tensor pipe 3.6%, conflicts 61% on the S round trip. Amdahl's law.
 - *Number:* 2.66 ms (1.03×).
 
-### 4.10 mma.sync with S in registers (stage 10)
-- *Changed:* PTX `mma.sync.m16n8k16`, whose register layout is documented.
-- *Snippets:* the `mma_16816` asm wrapper; the Q / K fragment loads with their offsets; the C-layout store.
-- *Explainers:* the lane seating chart (g = lane / 4, t = lane % 4); counting registers per lane; half2 packing; the
-  one-warp layout test (`learning/mma_layout.cu`) and the bugs it caught; the FA2 trick (C layout of two S tiles = A
-  layout of one P slice).
-- *Profiler / numbers:* fill in after 10e.
-- *Against production:* PyTorch SDPA's FA2 backend on the same workloads, and % of peak (tensor-core fp16 for stage
-  10, FP32 for the scalar stages) so the TFLOPS mean something.
-- *Precision table:* max error per stage, fp32 → fp16 → tensor cores, against the fp16-rounded reference.
+### 4.10 mma.sync: both matmuls on tensor cores, S and P in registers (stage 10)
+- *Changed:* PTX `mma.sync.m16n8k16`, whose register layout is documented, for `QKᵀ` *and* P·V; the online softmax runs
+  on the accumulators; `S_smem` is gone.
+- *Built in small gated steps* (worth a short "how I de-risked it" paragraph): layout test → `QKᵀ` on mma with S still
+  stored → Q fragments loaded once → mask in registers → softmax in registers with a temporary handoff to the scalar
+  P·V → P·V on mma. Each step passed the gate before the next.
+- *Snippets:* the `mma_16816` asm wrapper; the Q fragment loads; the mask using `q_rows[e / 2]` and `8j + 2t + e % 2`;
+  the two-shuffle quad max; the safe-base update (`m_use`); the four `pack_f2h2` lines that turn two S tiles into one
+  P fragment; the V gather.
+- *Explainers:*
+  - the lane seating chart (g = lane / 4, t = lane % 4) and why rows are g and g + 8 (16 rows, 8 quads)
+  - counting registers per lane; half2 packing
+  - the one-warp layout test (`learning/mma_layout.cu`) and the bugs it caught
+  - a row lives in one quad → 2 shuffles for the max; why ℓ can stay a partial sum until the epilogue (same corr
+    across the quad, linearity)
+  - the safe exponent base instead of a branch (mma needs every lane)
+  - the FA2 trick: C layout of two S tiles = A layout of one P slice, so P never moves between lanes
+  - why V needs a gather (k = key is a row of V, unlike Kᵀ)
+- *Precision:* P is rounded to fp16 for the second mma, as in FA2. Measured cost alone: up to 2.8e-4; gate tolerance
+  2× that, per fixture. Error vs fp32 is still dominated by fp16 inputs (~1e-3).
+- *Profiler / numbers:* fill in after profiling (expect: S round-trip conflicts gone, tensor-pipe use up, FFMAs down).
+
+### 4.11 Skip-aware prefetch (stage 11, the final kernel)
+- *Changed:* the loop bound becomes `min(T_c, highest_qidx / B_c + 1)` for causal blocks, so the prefetch never issues a
+  masked tile. Masked tiles are a suffix of the loop because keys only grow.
+- *Snippet:* the `n_tiles` line and the `iter + 1 < n_tiles` prefetch condition.
+- *Prediction vs result:* half the K/V bytes for causal. Whether it shows up in time depends on whether stage 10 was
+  waiting on loads at all; DRAM was under 3% through stage 9. Output bit-identical to stage 10.
+- *Profiler / numbers:* fill in after profiling.
+
+### 4.12 Against production
+- PyTorch SDPA's FA2 backend on the same workloads (`benchmarks/sdpa_baseline.py`).
+- % of peak: tensor-core fp16 for stages 9–11, FP32 for the scalar stages, so the TFLOPS mean something.
+- Precision table: max error per stage, fp32 → fp16 → tensor cores with fp16 P, against the matching reference.
 
 ## 5. Conclusion and what's next
 
@@ -160,17 +185,24 @@ Open with the progression chart so the reader knows where it ends.
   - WMMA, expected a big jump, gave 3% (Amdahl: P·V still scalar), and the first version had a race.
 - **What generalised:** profile before guessing; count instructions; read the SASS; keep every stage; separate rounding
   from bugs; occupancy and bandwidth were never the bottleneck here.
-- **Where this kernel goes next:** `ldmatrix` and swizzled smem for the 8-way fragment conflicts; skip-aware prefetch.
+- **Where this kernel goes next** (future work, not done): `ldmatrix` / `ldmatrix.trans` (one instruction per fragment,
+  hardware transpose for V); swizzled shared memory for the 8-way K fragment conflicts and the V gather conflicts;
+  `cp.async` for the Q tile.
 - **Next projects:** *(your call; fill in)* — 1–2 sentences each on what and why.
 
 ---
 
 ## Open items before drafting
 
-- [ ] Stage 10 numbers: gate, profile, charts (§4.10)
+Needs the GPU:
+- [ ] Profile stages 10–11 (`run_ncu.py 10 11`), then `summarize.py` and `make_charts.py`
+- [ ] Optional: re-profile stages 1–9 so every number comes from one run
 - [ ] SDPA baseline on the same workloads (`benchmarks/sdpa_baseline.py`)
-- [ ] N-scaling sweep for the final kernel + naive PyTorch memory (§2)
-- [ ] % of peak for each stage (§4.10)
-- [ ] Precision table across stages (§4.10)
+- [ ] N-scaling sweep for the final kernel + naive PyTorch memory (§2) — needs fixtures at each N
+
+No GPU needed (once the numbers exist):
+- [ ] Stage 10–11 numbers into README, `stages/README.md`, the ladder diagram and §4.10–4.11
+- [ ] % of peak for each stage (§4.12)
+- [ ] Precision table across stages (§4.12) — from `results/correctness.csv`
 - [ ] Next projects for §5
 - [ ] Rewrite every "lesson" line in your own voice; the ones in the repo are notes, not prose

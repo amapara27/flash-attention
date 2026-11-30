@@ -57,9 +57,11 @@
   #include "../stages/09_wmma_qk/kernel.cuh"
   #define STAGE_NAME "09_wmma_qk"
 #elif STAGE == 10
-  // work in progress - built from the live kernel, not an extracted commit
-  #include "../kernels/flash_attention_mma.cuh"
+  #include "../stages/10_mma/kernel.cuh"
   #define STAGE_NAME "10_mma"
+#elif STAGE == 11
+  #include "../stages/11_skip_prefetch/kernel.cuh"
+  #define STAGE_NAME "11_skip_prefetch"
 #else
   #error "unknown STAGE"
 #endif
@@ -76,7 +78,7 @@ constexpr int smem_bytes() {
     else if constexpr (STAGE == 7) return 2 * (BR * DK + BC * DK + BC * DV);
     else if constexpr (STAGE == 8) return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV);
     else if constexpr (STAGE == 9) return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV) + 4 * BR * BC;
-    // stage 10: Q + double-buffered K / V only - S / P stay in registers
+    // stages 10+: Q + double-buffered K / V only - S / P stay in registers
     else return 2 * (BR * DK + 2 * BC * DK + 2 * BC * DV);
 }
 
@@ -100,7 +102,7 @@ void run_kernel(T_in *Q, T_in *K, T_in *V, float *O, int B, int N) {
     flash_attention<H, BR, BC, DK, DV, CAUSAL><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
 #elif STAGE == 8
     flash_attention<H, BR, BC, DK, DV, CAUSAL, __half><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
-#elif STAGE == 10
+#elif STAGE >= 10
     flash_attention_mma<H, BR, BC, DK, DV, CAUSAL, __half><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);
 #else
     flash_attention_wmma<H, BR, BC, DK, DV, CAUSAL, __half><<<dim3(CEIL_DIV(N, BR), H, B), threads>>>(Q, K, V, O, N);

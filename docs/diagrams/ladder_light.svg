@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1268" height="512" viewBox="0 0 1268 512" font-family="DejaVu Sans, Verdana, Segoe UI, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1268" height="662" viewBox="0 0 1268 662" font-family="DejaVu Sans, Verdana, Segoe UI, Helvetica, Arial, sans-serif">
 <defs><marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1e293b"/></marker></defs>
-<rect width="1268" height="512" rx="14" fill="#f8fafc"/>
+<rect width="1268" height="662" rx="14" fill="#f8fafc"/>
 <rect x="44" y="44" width="232" height="72" rx="12" fill="#ffffff" stroke="#1e293b" stroke-width="2"/>
 <text x="160.0" y="75" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">1 · Tiled</text>
 <text x="160.0" y="96" text-anchor="middle" font-size="12" fill="#64748b">3.42 ms · non-causal</text>
@@ -28,9 +28,18 @@
 <rect x="676" y="344" width="232" height="72" rx="12" fill="#1e293b" stroke="#1e293b" stroke-width="2"/>
 <text x="792.0" y="375" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">9 · WMMA QKᵀ</text>
 <text x="792.0" y="396" text-anchor="middle" font-size="12" fill="#94a3b8">2.66 ms · 1.03×</text>
-<rect x="992" y="344" width="232" height="72" rx="12" fill="#ffffff" stroke="#1e293b" stroke-width="2" stroke-dasharray="6 5"/>
-<text x="1108.0" y="375" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">10 · mma.sync</text>
-<text x="1108.0" y="396" text-anchor="middle" font-size="12" fill="#64748b">in progress</text>
+<rect x="992" y="344" width="232" height="72" rx="12" fill="#1e293b" stroke="#1e293b" stroke-width="2"/>
+<text x="1108.0" y="375" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">10 · mma.sync</text>
+<text x="1108.0" y="396" text-anchor="middle" font-size="12" fill="#94a3b8">both matmuls on tensor cores</text>
+<rect x="992" y="494" width="232" height="72" rx="12" fill="#1e293b" stroke="#1e293b" stroke-width="2"/>
+<text x="1108.0" y="525" text-anchor="middle" font-size="15" font-weight="700" fill="#ffffff">11 · Skip-aware prefetch</text>
+<text x="1108.0" y="546" text-anchor="middle" font-size="12" fill="#94a3b8">final FA2 kernel</text>
+<rect x="676" y="494" width="232" height="72" rx="12" fill="#ffffff" stroke="#1e293b" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="792.0" y="525" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">12 · ldmatrix</text>
+<text x="792.0" y="546" text-anchor="middle" font-size="12" fill="#64748b">work in progress</text>
+<rect x="360" y="494" width="232" height="72" rx="12" fill="#ffffff" stroke="#1e293b" stroke-width="2" stroke-dasharray="6 5"/>
+<text x="476.0" y="525" text-anchor="middle" font-size="15" font-weight="700" fill="#0f172a">13 · Swizzled smem</text>
+<text x="476.0" y="546" text-anchor="middle" font-size="12" fill="#64748b">work in progress</text>
 <line x1="276" y1="80.0" x2="354" y2="80.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
 <line x1="592" y1="80.0" x2="670" y2="80.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
 <line x1="908" y1="80.0" x2="986" y2="80.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
@@ -40,12 +49,15 @@
 <line x1="476.0" y1="266" x2="476.0" y2="338" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
 <line x1="592" y1="380.0" x2="670" y2="380.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
 <line x1="908" y1="380.0" x2="986" y2="380.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
-<rect x="442.4" y="445" width="14" height="14" rx="4" fill="#1e293b" stroke="#1e293b" stroke-width="1.5"/>
-<text x="464.4" y="457" font-size="12.5" fill="#475569">Faster</text>
-<rect x="525.6" y="445" width="14" height="14" rx="4" fill="#dc2626" stroke="#dc2626" stroke-width="1.5"/>
-<text x="547.6" y="457" font-size="12.5" fill="#475569">Slower</text>
-<rect x="608.8000000000001" y="445" width="14" height="14" rx="4" fill="#ffffff" stroke="#1e293b" stroke-width="1.5"/>
-<text x="630.8000000000001" y="457" font-size="12.5" fill="#475569">Baseline</text>
-<rect x="706.4000000000001" y="445" width="14" height="14" rx="4" fill="#ffffff" stroke="#1e293b" stroke-width="1.5" stroke-dasharray="3 2"/>
-<text x="728.4000000000001" y="457" font-size="12.5" fill="#475569">In progress</text>
+<line x1="1108.0" y1="416" x2="1108.0" y2="488" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
+<line x1="992" y1="530.0" x2="914" y2="530.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
+<line x1="676" y1="530.0" x2="598" y2="530.0" stroke="#1e293b" stroke-width="2" marker-end="url(#head)"/>
+<rect x="424.4" y="595" width="14" height="14" rx="4" fill="#1e293b" stroke="#1e293b" stroke-width="1.5"/>
+<text x="446.4" y="607" font-size="12.5" fill="#475569">Faster</text>
+<rect x="507.59999999999997" y="595" width="14" height="14" rx="4" fill="#dc2626" stroke="#dc2626" stroke-width="1.5"/>
+<text x="529.5999999999999" y="607" font-size="12.5" fill="#475569">Slower</text>
+<rect x="590.8" y="595" width="14" height="14" rx="4" fill="#ffffff" stroke="#1e293b" stroke-width="1.5"/>
+<text x="612.8" y="607" font-size="12.5" fill="#475569">Baseline</text>
+<rect x="688.4" y="595" width="14" height="14" rx="4" fill="#ffffff" stroke="#1e293b" stroke-width="1.5" stroke-dasharray="3 2"/>
+<text x="710.4" y="607" font-size="12.5" fill="#475569">Work in progress</text>
 </svg>

@@ -26,7 +26,7 @@ FIELDS = ["stage", "fixture", "causal", "dtype", "br", "bc", "threads", "smem_by
 
 
 BASE_TOL = 1e-4
-P16_STAGES = {10, 11, 12}   # P @ V on tensor cores - P rounded to fp16
+P16_STAGES = {10, 11}   # P @ V on tensor cores - P rounded to fp16
 
 
 @functools.lru_cache(maxsize=None)
@@ -79,7 +79,7 @@ def main():
     stages = [int(s) for s in sys.argv[1:]] or list(STAGES)
     rows = []
     for s in stages:
-        repeats = 10 if s in (9, 10) else 3
+        repeats = 10 if s >= 9 else 3
         for wl in STAGE_WORKLOADS[s]:
             fixture, causal = WORKLOADS[wl]
             for br, bc in TILES:

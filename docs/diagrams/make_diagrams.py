@@ -195,7 +195,7 @@ def verification(theme):
 
 
 def ladder(theme):
-    d = Diagram(4, 3, theme)
+    d = Diagram(4, 4, theme)
     stages = [   # key, col, row, title, subtitle, kind
         ("s1", 0, 0, "1 · Tiled", "3.42 ms · non-causal", "outline"),
         ("s2", 1, 0, "2 · Causal mask", "8.82 ms · 0.39×", "red"),
@@ -206,7 +206,10 @@ def ladder(theme):
         ("s7", 1, 1, "7 · fp16 storage", "3.80 ms · 1.38×", "dark"),
         ("s8", 1, 2, "8 · Double buffering", "2.74 ms · 1.39×", "dark"),
         ("s9", 2, 2, "9 · WMMA QKᵀ", "2.66 ms · 1.03×", "dark"),
-        ("s10", 3, 2, "10 · mma.sync", "in progress", "wip"),
+        ("s10", 3, 2, "10 · mma.sync", "both matmuls on tensor cores", "dark"),
+        ("s11", 3, 3, "11 · Skip-aware prefetch", "final FA2 kernel", "dark"),
+        ("s12", 2, 3, "12 · ldmatrix", "work in progress", "wip"),
+        ("s13", 1, 3, "13 · Swizzled smem", "work in progress", "wip"),
     ]
     for s in stages:
         d.node(*s)
@@ -214,7 +217,7 @@ def ladder(theme):
     for a, b in zip(keys, keys[1:]):
         d.arrow(a, b)
     d.legend([(d.sw("dark"), "Faster"), (d.sw("red"), "Slower"), (d.sw("outline"), "Baseline"),
-              (d.sw("wip"), "In progress")])
+              (d.sw("wip"), "Work in progress")])
     return d.svg()
 
 

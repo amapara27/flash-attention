@@ -1,7 +1,7 @@
 # Stages
 
 Every rung of the optimisation ladder, as the exact kernel that was benchmarked. Each `kernel.cuh` is extracted verbatim
-from the commit that finished the stage (`benchmarks/extract_stages.sh`), so diffing two neighbouring stages shows exactly
+from the commit that finished the stage (`benchmarks/extract_stages.sh`; stages 10–11 have their TODO comments stripped), so diffing two neighbouring stages shows exactly
 what that optimisation changed:
 
 ```bash
@@ -22,7 +22,8 @@ Full write-ups with profiler data: [`benchmarks/RESULTS.md`](../benchmarks/RESUL
 | 7 | [`07_fp16_smem`](07_fp16_smem/kernel.cuh) | `5687ebd` | fp16 Q/K/V, fp32 accumulation, `exp2f` with folded log₂e | 2.16 ms | 3.80 ms | Conflicts 53% → 16%: 64 B half-rows land 16 banks apart |
 | 8 | [`08_double_buffering`](08_double_buffering/kernel.cuh) | `c2d1ecf` | `cp.async` double-buffered K/V | 1.02 ms | 2.74 ms | Long-scoreboard stalls −96%, 81% issue-slot use. Prefetches skipped tiles too (2× bytes) |
 | 9 | [`09_wmma_qk`](09_wmma_qk/kernel.cuh) | `9f657c5` | WMMA tensor cores for `QKᵀ` | 0.82 ms | 2.66 ms | 3%: P·V still scalar, S round-trips through smem (61% conflicts) |
-| 10 | [`kernels/flash_attention_mma.cuh`](../kernels/flash_attention_mma.cuh) | — | `mma.sync` PTX, S in registers (in progress) | — | — | — |
+| 10 | [`10_mma`](10_mma/kernel.cuh) | `a623565` | `mma.sync` PTX for `QKᵀ` and P·V; softmax on the accumulators, S / P never leave registers | — | — | *(to profile)* |
+| 11 | [`11_skip_prefetch`](11_skip_prefetch/kernel.cuh) | *(uncommitted)* | Skip-aware prefetch: causal blocks stop at their last unmasked tile, so masked tiles are never loaded | — | — | *(to profile)* |
 
 ¹ Stage 1 is non-causal.
 
@@ -31,4 +32,5 @@ one warp per block the next tile's `cp.async` overwrote K/V that slower warps we
 wrong output and `compute-sanitizer --tool racecheck` confirmed it. Only the fixed `9f657c5` is benchmarked.
 
 The two kernels in [`kernels/`](../kernels) are the endpoints: `flash_attention.cuh` is the finished scalar kernel
-(stage 8, with tidied comments) and `flash_attention_mma.cuh` is the tensor-core kernel being built now.
+(stage 8, with tidied comments) and `flash_attention_mma.cuh` is the final tensor-core FA2 kernel (stage 11, with
+notes on future optimisations).

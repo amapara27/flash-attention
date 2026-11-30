@@ -11,10 +11,9 @@
 
 #define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
 
-// stage 11 - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
+// stage 11 (final) - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
 // S / P never leave registers - the softmax runs on the accumulators, P is reused as the A operand of P @ V
 // skip-aware prefetch - causal blocks stop at their last unmasked tile, so masked tiles are never loaded
-// TODO(fa2) - later fixes
 
 // mma wrapper - d = a * b + d, accumulates in place ("+f" = read and write)
 // a, b are packed half2 regs ("r"), d is fp32 ("f")
@@ -127,7 +126,7 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
     __syncthreads();  
 
-    // TODO(fa2): Q load is still synchronous (plain loads + __float2half) - could go through cp.async like K/V
+    // future (cp.async Q): Q load is still synchronous (plain loads + __float2half) - could go through cp.async like K/V
 
     // load Q fragments - once, before the K/V loop - Q never changes
     // warp_row_base + g (row), 16 * kk (starting col - chunk of d), 2 * t (adjacent col pair), row stride D_K
@@ -277,8 +276,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             for (int kk = 0; kk < D_K / 16; ++kk) {
                 // matmul: 16 x 16 * 16 x 8 = 16 x 8
 
-                // TODO(stage 12): ldmatrix for the Q / K fragment loads
-                // TODO(stage 13): swizzle Ks - the K frag loads are 8-way bank conflicts with 128 B rows
+                // future (ldmatrix): one instruction per fragment for the Q / K fragment loads
+                // future (swizzle): Ks - the K frag loads are 8-way bank conflicts with 128 B rows
                 // K frags (B operand) - a row of K is a col of K^T, so the d pair is adjacent
                 // 8 * j + g (key), 16 * kk (starting col), 2 * t (adjacent col pair of K, one row apart in K^T), row stride D_K
                 // double buffering: iter % 2
@@ -382,8 +381,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
                 // V frag (B operand) - k = key (row of V), n = col 8v + g
                 // the pair is two rows apart in smem, so gather with two 16 bit loads + pack
                 // double buffering: needs iter % 2 index
-                // TODO(stage 12): ldmatrix.trans replaces this gather (transposes V rows into the B layout in hardware)
-                // TODO(stage 13): swizzle Vs - the 4 t lanes read rows 2t apart (256 B) -> same bank
+                // future (ldmatrix.trans): replaces this gather (transposes V rows into the B layout in hardware)
+                // future (swizzle): Vs - the 4 t lanes read rows 2t apart (256 B) -> same bank
 
                 // 16 * kc gets start of 16 key chunk, 2 * t + (0, 1, 8, or 9) gets the key, D_V is row stride, 
                 // 8 * v gets the starting col of the O tile, g gets the col within it

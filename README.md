@@ -14,15 +14,16 @@ The repo is the whole derivation, not just the final kernel. A plain attention r
 reference in PyTorch, then a fused CUDA kernel, then a ladder of optimisation stages. Each stage is kept as the exact code
 that was benchmarked, with what the profiler said about it.
 
-**Where it stands:** causal prefill at N = 4096, d = 64 runs in **0.82 ms on 1 head** and **2.66 ms on 4 heads**:
-10.7× and 6.8× faster than the first causal kernel. Stage 10, both matmuls on tensor cores with S in registers,
-is in progress.
+**Where it stands:** the FlashAttention-2 forward is complete. Stage 11 runs both matmuls on tensor cores with
+`mma.sync`, keeps S and P in registers, and never loads a K/V tile it won't use. Through stage 9, causal prefill at
+N = 4096, d = 64 runs in **0.82 ms on 1 head** and **2.66 ms on 4 heads** (10.7× and 6.8× faster than the first causal
+kernel); stages 10 and 11 are verified and waiting on their profiling run.
 
 **Contents**
 1. [Attention and FlashAttention](#1-attention-and-flashattention)
 2. [The process](#2-the-process)
 3. [Results](#3-results)
-4. [Current work and roadmap](#4-current-work-and-roadmap)
+4. [The final kernel and what's next](#4-the-final-kernel-and-whats-next)
 5. [Repository layout](#5-repository-layout)
 6. [Quick start](#6-quick-start)
 7. [References](#7-references)
@@ -71,7 +72,7 @@ the end.
 
 ### How this kernel maps it onto the GPU
 
-The target design (stage 10) with the memory level each piece lives in:
+The final kernel (stage 11), with the memory level each piece lives in:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/dataflow_dark.svg">
@@ -110,11 +111,12 @@ Each stage fixed what the previous profile pointed at, and several problems were
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/ladder_dark.svg">
-  <img alt="The ten stages in order with their best times: 1 tiled 3.42 ms non-causal, 2 causal mask 8.82 ms (slower), 3 tile skipping 7.39 ms, 4 multi-head 18.20 ms on 4 heads, 5 S in registers 4.55 ms (4.00×), 6 warp partitioning 5.26 ms (slower), 7 fp16 storage 3.80 ms, 8 double buffering 2.74 ms, 9 WMMA QKᵀ 2.66 ms, 10 mma.sync in progress." src="docs/diagrams/ladder_light.svg">
+  <img alt="The ten stages in order with their best times: 1 tiled 3.42 ms non-causal, 2 causal mask 8.82 ms (slower), 3 tile skipping 7.39 ms, 4 multi-head 18.20 ms on 4 heads, 5 S in registers 4.55 ms (4.00×), 6 warp partitioning 5.26 ms (slower), 7 fp16 storage 3.80 ms, 8 double buffering 2.74 ms, 9 WMMA QKᵀ 2.66 ms, 10 mma.sync (both matmuls on tensor cores), 11 skip-aware prefetch (the final FA2 kernel), then 12 ldmatrix and 13 swizzled shared memory as work in progress." src="docs/diagrams/ladder_light.svg">
 </picture>
 
 Best tile per stage: 1 head through stage 3, 4 heads from stage 4; × is the speedup over the stage before. Red stages
-got *slower*; stage 5's unroll also fixed the Q re-reads stage 2 introduced.
+got *slower*; stage 5's unroll also fixed the Q re-reads stage 2 introduced. Dashed stages (12–13) are work in
+progress.
 
 | # | Stage | What changed | Kernel |
 |---|---|---|---|
@@ -127,7 +129,8 @@ got *slower*; stage 5's unroll also fixed the Q re-reads stage 2 introduced.
 | 7 | fp16 storage | `__half` Q/K/V, fp32 accumulation, `exp2f` with log₂e folded into the scale | [`stages/07_fp16_smem`](stages/07_fp16_smem/kernel.cuh) |
 | 8 | Double buffering | `cp.async` prefetch of tile i+1 while tile i computes | [`stages/08_double_buffering`](stages/08_double_buffering/kernel.cuh) |
 | 9 | WMMA | `QKᵀ` on tensor cores with 16×16×16 WMMA fragments | [`stages/09_wmma_qk`](stages/09_wmma_qk/kernel.cuh) |
-| 10 | mma.sync | Both matmuls on `mma.sync` PTX, S and P in registers (in progress) | [`kernels/flash_attention_mma.cuh`](kernels/flash_attention_mma.cuh) |
+| 10 | mma.sync | Both matmuls on `mma.sync` PTX; softmax on the accumulators, S and P never leave registers | [`stages/10_mma`](stages/10_mma/kernel.cuh) |
+| 11 | Skip-aware prefetch | Causal blocks stop at their last unmasked tile, so masked tiles are never loaded | [`stages/11_skip_prefetch`](stages/11_skip_prefetch/kernel.cuh) |
 
 Every stage is extracted verbatim from the commit that finished it, so `diff stages/0N… stages/0N+1…` shows exactly
 one optimisation. Per-stage commits and profiler numbers: [`stages/README.md`](stages/README.md).
@@ -138,11 +141,6 @@ one optimisation. Per-stage commits and profiler numbers: [`stages/README.md`](s
 
 Every stage re-extracted and benchmarked with one harness, one metric set and one methodology, across a
 B_r × B_c ∈ {16, 32, 64, 128} × {16, 32, 64} sweep, and every configuration checked against an fp64 reference first.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/progression_dark.png">
-  <img alt="Best time per optimisation stage, 1 head and 4 heads: causal attention goes from 8.82 to 0.82 ms on 1 head and from 18.20 to 2.66 ms on 4 heads." src="benchmarks/charts/progression_light.png">
-</picture>
 
 | # | Stage | 1 head | 4 heads | Speedup (4 heads) |
 |---|---|---|---|---|
@@ -156,13 +154,10 @@ B_r × B_c ∈ {16, 32, 64, 128} × {16, 32, 64} sweep, and every configuration 
 | 9 | WMMA tensor cores for `QKᵀ` | **0.82 ms (0.58)** | **2.66 ms (1.88)** | 1.03× |
 
 Nsight Compute duration at base clocks; boost-clock wall time in brackets. Stage 1 (non-causal only) runs 3.42 ms (2.68).
+Stages 10–11 will be added after their profiling run.
 
-### Where the cycles went
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/stalls_dark.png">
-  <img alt="Average cycles per issued instruction by stall reason, stages 4 to 9, 4 heads: shared-memory waits dominate stage 4 (14.1 of 20.4 cycles); stage 6 adds 4.1 cycles of MIO throttle; stage 8 is lowest at 4.6." src="benchmarks/charts/stalls_light.png">
-</picture>
+Charts for the progression, the stall breakdown per stage and the tile sweep are in
+[`benchmarks/charts/`](benchmarks/charts) (light and dark), generated by `benchmarks/make_charts.py`.
 
 ### What the profiling showed
 
@@ -188,64 +183,67 @@ Nsight Compute duration at base clocks; boost-clock wall time in brackets. Stage
 
 ### Tile size
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/tiles_dark.png">
-  <img alt="Heatmaps of every B_r × B_c tile relative to each stage's best, stages 4 to 9, 4 heads causal: the best tile moves from 128×32 in early stages to 64×16 and 32×16 at the end." src="benchmarks/charts/tiles_light.png">
-</picture>
-
 The best tile shrinks as the kernel improves: once per-tile work is cheap, more blocks (better causal load balance)
 matter more. B_c = 64 is never competitive after stage 5 because of register pressure.
 
 ### Correctness
 
-234 checks across all stages and tiles against fp64 CPU references. Worst kernel error is 8.4e-7 on the perf shapes and
-2.6e-5 on the adversarial ragged batch; fp16 input rounding alone accounts for ~1e-3 against fp32.
+370 checks across all stages and tiles against fp64 CPU references, all passing. Through stage 9 the worst error is
+8.4e-7 on the perf shapes and 2.6e-5 on the adversarial ragged batch; fp16 input rounding alone accounts for ~1e-3
+against fp32.
+
+Stages 10–11 round P to fp16 for the tensor-core P·V, as FA2 does, which costs up to 2.8e-4 on its own. Their
+tolerance is twice that cost, measured per fixture against a reference that rounds P the same way; their worst error is
+2.8e-4.
 
 Full write-ups, per-stage tables and tile sweeps: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
 ---
 
-## 4. Current work and roadmap
+## 4. The final kernel and what's next
 
-### Stage 10: `mma.sync` with S in registers
+### Stage 10: both matmuls on `mma.sync`
 
 WMMA fragments are opaque: NVIDIA doesn't document which lane holds which element, so stage 9 had to store S to shared
 memory before it could take a row max. `mma.sync.m16n8k16` is the PTX underneath WMMA, and its register layout *is*
 documented. Lane `L` owns rows `L/4` and `L/4 + 8`, columns `2(L%4)` and `+1`. That allows the softmax to run on the
-accumulators directly, and because the accumulator (C) layout of two adjacent 16×8 S tiles equals the A-operand layout
-of one 16×16 P slice, P feeds the second MMA without moving between lanes.
+accumulators directly. A row is spread over the 4 lanes of a quad, so the row max takes two `__shfl_xor_sync` steps,
+and ℓ stays a per-lane partial sum until one reduction at the end.
+
+The accumulator (C) layout of two adjacent 16×8 S tiles is exactly the A-operand layout of one 16×16 P slice. So P is
+packed to fp16 in place and feeds the second `mma.sync` without moving between lanes, and S and P never reach shared
+memory. V has to be gathered into the B layout with two 16-bit loads per register, because its key pairs sit a row
+apart.
 
 [`learning/mma_layout.cu`](learning/mma_layout.cu) is a one-warp test that pins the layout down against a CPU reference
 before it's used in the kernel.
 
-**Why S is still written to shared memory.** For now, `QKᵀ` runs on `mma.sync` but the accumulators are stored to a
-per-block `S_smem` tile, and the stage 9 scalar softmax and P·V read them back. That tile is B_r × B_c and on-chip, not
-the N × N matrix FlashAttention avoids. It's a temporary step so the new fragment code is verified on its own before the
-softmax changes. It still costs a round trip of every score through shared memory (61% bank conflicts in stage 9), and it
-goes away when the softmax runs on the accumulator registers and P feeds the second `mma.sync` directly.
+### Stage 11: skip-aware prefetch
 
+Through stage 10, the double-buffered loop prefetched tile i+1 before checking whether it would be skipped, so causal
+blocks loaded every K/V tile: exactly 2× the necessary `cp.async` bytes. Masked tiles are always a suffix of the loop,
+because the keys only grow, so stage 11 stops the loop at the block's last unmasked tile, as FA2 does. Masked tiles are
+never loaded, and the output is bit-identical to stage 10.
 
-### Known issue
+### Status
 
-The double-buffered loop prefetches tile i+1 before checking whether it'll be skipped, so every block loads every K/V
-tile. Hardware counters show exactly 2× the necessary `cp.async` bytes. It's cheap today (DRAM under 3% utilised), but the
-fix is to stop the loop at the block's last non-skipped tile.
-
-### Roadmap
-
-- [x] fp16 tile storage with fp32 accumulation
-- [x] `cp.async` double buffering of the K/V tiles
-- [x] Nsight Compute profiling of every stage
-- [x] WMMA tensor-core `QKᵀ` prototype
-- [x] `mma.sync` layout test and `QKᵀ` on `mma.sync`
-- [ ] Softmax on the accumulators, S never in shared memory
-- [ ] `P·V` on tensor cores
-- [ ] `ldmatrix` / `ldmatrix.trans` fragment loads (stage 11)
-- [ ] Swizzled shared-memory layouts (stage 12)
-- [ ] Skip-aware prefetch
+- [x] Tiled online-softmax forward, causal masking, tile skipping, batched multi-head
+- [x] fp16 tile storage with fp32 accumulation, `cp.async` double buffering
+- [x] Nsight Compute profiling of stages 1–9
+- [x] Tensor-core `QKᵀ` (WMMA prototype, then `mma.sync`)
+- [x] Softmax on the accumulators; `P·V` on tensor cores; S and P never in shared memory
+- [x] Skip-aware prefetch
+- [ ] Profiling stages 10–11
 - [ ] Comparison against PyTorch SDPA's FlashAttention-2 backend (`benchmarks/sdpa_baseline.py`)
 
----
+### Future optimisations (stages 12–13, work in progress)
+
+- **Stage 12: `ldmatrix` / `ldmatrix.trans`.** One instruction loads a whole fragment from shared memory, in place of 4–8 scalar
+  loads per lane. `.trans` transposes V in hardware, replacing the 16-bit gather.
+- **Stage 13: swizzled shared-memory layouts.** With 128 B rows, the K fragment loads are 8-way bank conflicts and the V gather
+  conflicts across rows. XOR-swizzling the `cp.async` store addresses and the fragment load addresses together removes
+  them.
+- **`cp.async` for the Q tile.** Q is still loaded synchronously once per block, a small fixed cost.
 
 ## 5. Repository layout
 
@@ -260,17 +258,17 @@ fix is to stop the loop at the block's last non-skipped tile.
 │   └── attention.ipynb         #   single- and multi-head exploration
 ├── stages/                     # every optimisation stage, verbatim from its commit
 │   ├── README.md               #   index: commit, change, what profiling showed
-│   └── 01_tiled … 09_wmma_qk/kernel.cuh
+│   └── 01_tiled … 11_skip_prefetch/kernel.cuh
 ├── kernels/                    # the two endpoints
 │   ├── flash_attention.cuh     #   finished scalar FA2 (stage 8): fp16, cp.async double buffering
-│   └── flash_attention_mma.cuh #   stage 10, in progress: mma.sync tensor cores
+│   └── flash_attention_mma.cuh #   final FA2 (stage 11): mma.sync tensor cores, S / P in registers
 ├── learning/
 │   └── mma_layout.cu           # one-warp m16n8k16 fragment-layout test
 ├── docs/diagrams/              # README diagrams (make_diagrams.py -> light + dark SVGs)
 ├── benchmarks/                 # one harness for every stage: gate, profile, time, charts
 │   ├── README.md               #   method and how to reproduce
 │   ├── RESULTS.md              #   full results and per-stage write-ups
-│   ├── charts/                 #   the figures above (light and dark)
+│   ├── charts/                 #   result charts (light and dark)
 │   └── results/                #   correctness.csv, summary.csv, timing.csv
 └── blog/
     └── outline.md              # outline for the write-up
@@ -288,15 +286,15 @@ PyTorch and NumPy for the fixtures, matplotlib for the charts, and Nsight Comput
 (cd reference && python dump_trace.py)      # run from reference/: it writes ../matrices and traces/
 bash benchmarks/make_fixtures.sh
 
-# 2. build one binary per stage (stage 10 = the in-progress mma.sync kernel)
+# 2. build one binary per stage (stage 11 = the final mma.sync kernel)
 cd benchmarks
-bash build_all.sh                           # every stage, ~10 min; or a subset: bash build_all.sh 8 10
+bash build_all.sh                           # every stage, ~10 min; or a subset: bash build_all.sh 8 11
 
 # 3. correctness gate: every workload × tile -> results/correctness.csv
-python run_gate.py                          # or one stage: python run_gate.py 10
+python run_gate.py                          # or one stage: python run_gate.py 11
 
 # 4. run one configuration by hand (modes: check | profile | time)
-./bin/bench_s10 --fixture fixtures/batch4_4096 --causal 1 --br 64 --bc 16 --mode time
+./bin/bench_s11 --fixture fixtures/batch4_4096 --causal 1 --br 64 --bc 16 --mode time
 
 # 5. profile every passing config, summarise, redraw the charts
 python run_ncu.py && python summarize.py && python make_charts.py
