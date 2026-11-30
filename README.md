@@ -1,11 +1,13 @@
-# FlashAttention-2: Forward Kernel from Scratch
+<h1 align="center">FlashAttention-2: Forward Kernel from Scratch</h1>
 
-![CUDA](https://img.shields.io/badge/CUDA-C%2B%2B-76B900?logo=nvidia&logoColor=white)
-![PTX](https://img.shields.io/badge/PTX-mma.sync-76B900?logo=nvidia&logoColor=white)
-![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-extension%20%2B%20verification-EE4C2C?logo=pytorch&logoColor=white)
-![GPU](https://img.shields.io/badge/GPU-RTX%203060%20Ti%20(Ampere%2C%20CC%208.6)-blue)
-[![build](https://github.com/amapara27/flash-attention/actions/workflows/build.yml/badge.svg)](https://github.com/amapara27/flash-attention/actions/workflows/build.yml)
+<p align="center">
+  <img src="https://img.shields.io/badge/CUDA-C%2B%2B-76B900?logo=nvidia&logoColor=white" alt="CUDA">
+  <img src="https://img.shields.io/badge/PTX-mma.sync-76B900?logo=nvidia&logoColor=white" alt="PTX">
+  <img src="https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/PyTorch-extension%20%2B%20verification-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
+  <img src="https://img.shields.io/badge/GPU-RTX%203060%20Ti%20(Ampere%2C%20CC%208.6)-blue" alt="GPU">
+  <a href="https://github.com/amapara27/flash-attention/actions/workflows/build.yml"><img src="https://github.com/amapara27/flash-attention/actions/workflows/build.yml/badge.svg" alt="build"></a>
+</p>
 
 Attention is the core of every transformer, and its textbook form wastes most of its time moving a huge matrix in
 and out of GPU memory. This repo builds FlashAttention-2, the algorithm that avoids that, from scratch in CUDA on a
