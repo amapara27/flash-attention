@@ -62,6 +62,9 @@
 #elif STAGE == 11
   #include "../stages/11_skip_prefetch/kernel.cuh"
   #define STAGE_NAME "11_skip_prefetch"
+#elif STAGE == 12
+  #include "../stages/12_diagonal_mask/kernel.cuh"
+  #define STAGE_NAME "12_diagonal_mask"
 #else
   #error "unknown STAGE"
 #endif

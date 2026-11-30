@@ -13,6 +13,12 @@ extract() {   # extract <stage dir> <commit> <path> [first N lines]
     echo "$1  <-  $2:$3${4:+ (first $4 lines)}"
 }
 
+snapshot() {   # snapshot <stage dir> <path> - copies the working tree (a stage not committed yet)
+    mkdir -p "../stages/$1"
+    cp "../$2" "../stages/$1/kernel.cuh"
+    echo "$1  <-  working tree:$2 (uncommitted - switch to extract <commit> once committed)"
+}
+
 strip_todos() {   # strip_todos <stage dir> - drops TODO comments (and their indented continuation lines) from a snapshot
     awk '/\/\/ (TODO|future) \(|\/\/ TODO\(/ {skip=1; next} skip && /^[[:space:]]*\/\/[[:space:]]{8,}/ {next} {skip=0; print}' \
         "../stages/$1/kernel.cuh" > "../stages/$1/kernel.tmp" && mv "../stages/$1/kernel.tmp" "../stages/$1/kernel.cuh"
@@ -32,3 +38,5 @@ extract 10_mma               a623565 kernels/flash_attention_mma.cuh
 strip_todos 10_mma
 extract 11_skip_prefetch     d4ce342 kernels/flash_attention_mma.cuh
 strip_todos 11_skip_prefetch
+snapshot    12_diagonal_mask kernels/fa2_mma.cuh   # TODO: extract from the stage 12 commit
+strip_todos 12_diagonal_mask

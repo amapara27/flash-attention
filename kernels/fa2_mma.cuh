@@ -11,9 +11,10 @@
 
 #define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
 
-// stage 11 (final) - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
+// stage 12 - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
 // S / P never leave registers - the softmax runs on the accumulators, P is reused as the A operand of P @ V
 // skip-aware prefetch - causal blocks stop at their last unmasked tile, so masked tiles are never loaded
+// diagonal-only masking - only tiles that cross the diagonal (or run past N) pay for the per-element mask
 
 // mma wrapper - d = a * b + d, accumulates in place ("+f" = read and write)
 // a, b are packed half2 regs ("r"), d is fp32 ("f")
@@ -292,30 +293,47 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
         // local row_max across the cols this lane owns
         float m_tile[2] = {-CUDART_INF_F, -CUDART_INF_F};
 
-        // masking in registers + local row max
-        // B_c / 8 pieces of 8 keys - each mma output is 8 cols wide
-        #pragma unroll
-        for (int j = 0; j < B_c / 8; ++j) {
-            // 4 elements per lane: e / 2 determines the row, e % 2 determines which col of the pair
+        // only tiles that cross the diagonal or run past N can hold masked values - block-uniform, so no divergence
+        // causal: the tile's last key ((iter + 1) * B_c - 1) is past the block's first query (blockIdx.x * B_r)
+        // ragged: the tile runs past the last key (N - 1)
+        bool needs_mask = ((iter + 1) * B_c > N) || (causal && (iter + 1) * B_c - 1 > blockIdx.x * B_r);
+
+        if (needs_mask) {
+            // masking in registers + local row max
+            // B_c / 8 pieces of 8 keys - each mma output is 8 cols wide
             #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                int row = q_rows[e / 2]; // row g or g + 8
+            for (int j = 0; j < B_c / 8; ++j) {
+                // 4 elements per lane: e / 2 determines the row, e % 2 determines which col of the pair
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    int row = q_rows[e / 2]; // row g or g + 8
 
-                // iter * B_c - starting key idx of tile
-                // 8 * j - starting key idx of 8 key piece of S
-                // 2 * t - col pair, e % 2 - specific col
-                int k_idx = iter * B_c + 8 * j + 2 * t + (e % 2); // key index of the element
+                    // iter * B_c - starting key idx of tile
+                    // 8 * j - starting key idx of 8 key piece of S
+                    // 2 * t - col pair, e % 2 - specific col
+                    int k_idx = iter * B_c + 8 * j + 2 * t + (e % 2); // key index of the element
 
-                // causal masking - k_idx > row indicates key is later than query
-                // ragged tiled - k_idx >= N indicates out of bounds
-                if (k_idx >= N || (causal && k_idx > row)) {
-                    S_acc[j][e] = -CUDART_INF_F;
-                } else {
-                    S_acc[j][e] *= scale;
+                    // causal masking - k_idx > row indicates key is later than query
+                    // ragged tiled - k_idx >= N indicates out of bounds
+                    if (k_idx >= N || (causal && k_idx > row)) {
+                        S_acc[j][e] = -CUDART_INF_F;
+                    } else {
+                        S_acc[j][e] *= scale;
+                    }
+
+                    // compare S value to running max between the cols in the rows owned by this lane
+                    m_tile[e / 2] = fmaxf(m_tile[e / 2], S_acc[j][e]);
                 }
-
-                // compare S value to running max between the cols in the rows owned by this lane
-                m_tile[e / 2] = fmaxf(m_tile[e / 2], S_acc[j][e]);
+            }
+        } else {
+            // fully visible tile - scale + local row max only
+            #pragma unroll
+            for (int j = 0; j < B_c / 8; ++j) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    S_acc[j][e] *= scale;
+                    m_tile[e / 2] = fmaxf(m_tile[e / 2], S_acc[j][e]);
+                }
             }
         }
 
