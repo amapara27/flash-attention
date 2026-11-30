@@ -349,7 +349,7 @@ def tiles(rows, theme):
 
 
 # ---------------------------------------------------------------- 4. sequence-length scaling
-IMPLS = [("ours_stage11", "This kernel (stage 11)"), ("sdpa_flash", "PyTorch SDPA (FlashAttention-2)"),
+IMPLS = [("ours", "This kernel (fa2 extension)"), ("sdpa_flash", "PyTorch SDPA (FlashAttention-2)"),
          ("naive_pytorch", "Naive PyTorch (materialises S)")]
 
 

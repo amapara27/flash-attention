@@ -3,7 +3,8 @@
 For each PASS row in results/correctness.csv (workloads A0 / A / B):
   1. ncu, fixed metric set (metrics.txt), clocks locked to base, caches flushed,
      1 warmup launch skipped + 5 launches profiled  -> results/raw/<stage>/<name>.ncu-rep (+ .csv)
-  2. bench --mode time (boost clocks, no profiler, median of 50)  -> results/timing.csv
+  2. bench --mode time (boost clocks, no profiler): 3 separate processes x median of 50 launches, the median of
+     the three medians is kept (one process can land on a bad clock state)  -> results/timing.csv
 
 Existing reports are reused unless --force. Needs GPU perf-counter access. Under WSL2 this is set on the Windows host:
 NVIDIA Control Panel > Developer > Manage GPU Performance Counters > all users, then `wsl --shutdown`.
@@ -36,7 +37,8 @@ def report_name(r):
 
 def bench_args(r, mode):
     return [str(ROOT / f"bin/bench_s{STAGE_ID[r["stage"]]}"), "--fixture", f"fixtures/{r['fixture']}",
-            "--causal", r["causal"], "--br", r["br"], "--bc", r["bc"], "--mode", mode]
+            "--causal", r["causal"], "--br", r["br"], "--bc", r["bc"], "--mode", mode,
+            "--tol", r.get("tol") or "1e-4"]   # the gate's tolerance for this config (stages 10+ allow for fp16 P)
 
 
 def profile(r, force):
@@ -59,10 +61,18 @@ def profile(r, force):
     return "ok"
 
 
+REPEATS = 3
+
+
 def wall_time(r):
-    p = subprocess.run(bench_args(r, "time"), cwd=ROOT, capture_output=True, text=True)
-    fields = p.stdout.strip().splitlines()[-1].split(",")
-    return fields[-1] if fields[10] == "PASS" else ""
+    runs = []
+    for _ in range(REPEATS):
+        p = subprocess.run(bench_args(r, "time"), cwd=ROOT, capture_output=True, text=True)
+        fields = p.stdout.strip().splitlines()[-1].split(",")
+        if fields[10] != "PASS":
+            return ""
+        runs.append(float(fields[-1]))
+    return f"{sorted(runs)[len(runs) // 2]:.4f}"
 
 
 def main():
