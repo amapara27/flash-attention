@@ -1,5 +1,5 @@
-# Compile check: every optimisation stage, the layout test, and the extension's kernel instantiations.
-# No GPU on hosted runners, so nothing runs here; correctness lives in `make test` and `make gate` on a real GPU.
+# Compile check: every optimisation stage and the extension's kernel instantiations.
+# No GPU on hosted runners, so nothing runs here; correctness lives in `make gate` on a real GPU.
 name: build
 
 on:
@@ -17,8 +17,6 @@ jobs:
       - name: Build logs on failure
         if: failure()
         run: tail -n 30 benchmarks/bin/build_*.log
-      - name: Layout test
-        run: nvcc -O3 -arch=sm_86 -std=c++17 learning/mma_layout.cu -o mma_layout
       - name: fa2 kernel instantiations (head dim 32 / 64 / 128, fp16 / bf16, every tile)
         run: |
           for f in python/csrc/fa2_d*.cu; do

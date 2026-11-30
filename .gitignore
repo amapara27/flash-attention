@@ -36,3 +36,7 @@ python/fa2/*.so
 .pytest_cache/
 benchmarks/results/telemetry.csv
 benchmarks/results/run_all.log
+
+# local only - kept on disk, not published
+tests/
+learning/

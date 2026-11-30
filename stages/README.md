@@ -1,7 +1,7 @@
 # Stages
 
 Every rung of the optimisation ladder, as the exact kernel that was benchmarked. Each `kernel.cuh` is extracted verbatim
-from the commit that finished the stage (`benchmarks/extract_stages.sh`; stages 10–11 have their TODO comments stripped), so diffing two neighbouring stages shows exactly
+from the commit that finished the stage (`benchmarks/extract_stages.sh`; stages 10–12 have their TODO comments stripped), so diffing two neighbouring stages shows exactly
 what that optimisation changed:
 
 ```bash
@@ -9,7 +9,7 @@ diff stages/04_multihead/kernel.cuh stages/05_s_registers/kernel.cuh
 ```
 
 Times are Nsight Compute durations (clocks locked to base), causal, N = 4096, d = 64, best tile per stage.
-Full write-ups with profiler data: [`benchmarks/RESULTS.md`](../benchmarks/RESULTS.md).
+Full write-ups with profiler data: [`docs/OPTIMIZATIONS.md`](../docs/OPTIMIZATIONS.md).
 
 | # | Stage | Commit | What changed | 1 head | 4 heads | What profiling showed |
 |---|---|---|---|---|---|---|
@@ -23,7 +23,8 @@ Full write-ups with profiler data: [`benchmarks/RESULTS.md`](../benchmarks/RESUL
 | 8 | [`08_double_buffering`](08_double_buffering/kernel.cuh) | `c2d1ecf` | `cp.async` double-buffered K/V | 1.02 ms | 2.74 ms | Long-scoreboard stalls −96%, 81% issue-slot use. Prefetches skipped tiles too (2× bytes) |
 | 9 | [`09_wmma_qk`](09_wmma_qk/kernel.cuh) | `9f657c5` | WMMA tensor cores for `QKᵀ` | 0.82 ms | 2.66 ms | 3%: P·V still scalar, S round-trips through smem (61% conflicts) |
 | 10 | [`10_mma`](10_mma/kernel.cuh) | `a623565` | `mma.sync` PTX for `QKᵀ` and P·V; softmax on the accumulators, S / P never leave registers | — | — | *(to profile)* |
-| 11 | [`11_skip_prefetch`](11_skip_prefetch/kernel.cuh) | *(uncommitted)* | Skip-aware prefetch: causal blocks stop at their last unmasked tile, so masked tiles are never loaded | — | — | *(to profile)* |
+| 11 | [`11_skip_prefetch`](11_skip_prefetch/kernel.cuh) | `d4ce342` | Skip-aware prefetch: causal blocks stop at their last unmasked tile, so masked tiles are never loaded | — | — | *(to profile)* |
+| 12 | [`12_diagonal_mask`](12_diagonal_mask/kernel.cuh) | *(uncommitted)* | Only tiles that cross the diagonal or run past N run the per-element mask | — | — | *(to profile)* |
 
 ¹ Stage 1 is non-causal.
 
@@ -32,5 +33,5 @@ one warp per block the next tile's `cp.async` overwrote K/V that slower warps we
 wrong output and `compute-sanitizer --tool racecheck` confirmed it. Only the fixed `9f657c5` is benchmarked.
 
 [`kernels/`](../kernels) holds the three milestones: `fa2_scalar.cuh` is the finished scalar kernel (stage 8, with
-tidied comments), `fa2_mma.cuh` is the tensor-core kernel as profiled (stage 11), and `fa2.cuh` is the final
+tidied comments), `fa2_mma.cuh` is the tensor-core kernel as profiled (stage 12), and `fa2.cuh` is the final
 general version behind the `fa2` Python package (runtime H, d = 32 / 64 / 128, fp16 and bf16).

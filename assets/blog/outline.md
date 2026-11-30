@@ -8,10 +8,10 @@ of the best moments in this project are predictions that were wrong.
 
 **Per-kernel template** (section 4): *what changed* → *code snippet* → *why it should help* → *what the profiler said*
 → *one headline number* → *what it left on the table*. Keep full tables out of the post and link to
-`benchmarks/RESULTS.md`.
+`docs/OPTIMIZATIONS.md`.
 
 **Assets in the repo:** `benchmarks/charts/{progression,stalls,tiles}_{light,dark}.png` (regenerate after the stage 10–11
-profile), the SVG diagrams in `docs/diagrams/` (dataflow, verification, ladder), `stages/*/kernel.cuh` for snippets
+profile), the SVG diagrams in `assets/diagrams/` (dataflow, verification, ladder), `stages/*/kernel.cuh` for snippets
 (diff neighbouring stages to find them), `benchmarks/results/{summary,correctness}.csv`.
 
 ---
@@ -50,7 +50,7 @@ profile), the SVG diagrams in `docs/diagrams/` (dataflow, verification, ladder),
 4. How it maps onto a GPU: HBM → shared memory → registers.
 
 *Snippet:* the loop body of `reference/flash_attention.py` (the m_new / corr / ell / O_acc lines).
-*Figure:* the dataflow diagram (`docs/diagrams/dataflow`).
+*Figure:* the dataflow diagram (`assets/diagrams/dataflow`).
 *Figure (new measurement):* scaling with N, for the **final kernel only**: N = 512 → ~16k, time and peak memory,
 next to naive PyTorch attention until it runs out of the 8 GB. This shows the memory argument instead of stating it.
 
@@ -65,7 +65,7 @@ next to naive PyTorch attention until it runs out of the 8 GB. This shows the me
 - **Measurement:** one harness for every stage, clocks locked, caches flushed, 69 Nsight Compute metrics, median of 5;
   every stage re-extracted from its commit and re-run with the same method.
 
-*Figure:* the verification-pipeline diagram (`docs/diagrams/verification`).
+*Figure:* the verification-pipeline diagram (`assets/diagrams/verification`).
 *Sidebar: reading a profile.* One paragraph each: short scoreboard (waiting on smem), long scoreboard (waiting on
 global/local memory), MIO throttle (smem queue full), issue-slot utilisation (is the SM busy). Every later claim uses
 these.
@@ -153,7 +153,7 @@ Open with the progression chart so the reader knows where it ends.
 - *Explainers:*
   - the lane seating chart (g = lane / 4, t = lane % 4) and why rows are g and g + 8 (16 rows, 8 quads)
   - counting registers per lane; half2 packing
-  - the one-warp layout test (`learning/mma_layout.cu`) and the bugs it caught
+  - the one-warp layout test (`the one-warp layout test (local)`) and the bugs it caught
   - a row lives in one quad → 2 shuffles for the max; why ℓ can stay a partial sum until the epilogue (same corr
     across the quad, linearity)
   - the safe exponent base instead of a branch (mma needs every lane)
@@ -163,7 +163,7 @@ Open with the progression chart so the reader knows where it ends.
   2× that, per fixture. Error vs fp32 is still dominated by fp16 inputs (~1e-3).
 - *Profiler / numbers:* fill in after profiling (expect: S round-trip conflicts gone, tensor-pipe use up, FFMAs down).
 
-### 4.11 Skip-aware prefetch (stage 11, the final kernel)
+### 4.11 Skip-aware prefetch (stage 11)
 - *Changed:* the loop bound becomes `min(T_c, highest_qidx / B_c + 1)` for causal blocks, so the prefetch never issues a
   masked tile. Masked tiles are a suffix of the loop because keys only grow.
 - *Snippet:* the `n_tiles` line and the `iter + 1 < n_tiles` prefetch condition.
@@ -171,7 +171,16 @@ Open with the progression chart so the reader knows where it ends.
   waiting on loads at all; DRAM was under 3% through stage 9. Output bit-identical to stage 10.
 - *Profiler / numbers:* fill in after profiling.
 
-### 4.12 Against production
+### 4.12 Diagonal-only masking (stage 12)
+- *Changed:* one block-uniform check per tile, `needs_mask`. Only tiles that cross the diagonal (or run past N) run
+  the per-element mask; fully visible tiles just scale.
+- *The admission:* FA2 masks only the diagonal; this kernel had masked every tile since stage 2, and nobody noticed
+  because the output was always right. Good "what didn't work / what I missed" material.
+- *Snippet:* the `needs_mask` condition.
+- *Prediction vs result:* a small gain (the mask is cheap ALU work next to the shared-memory loads); fill in after
+  profiling.
+
+### 4.13 Against production
 - PyTorch SDPA's FA2 backend on the same workloads (`benchmarks/sdpa_baseline.py`).
 - % of peak: tensor-core fp16 for stages 9–11, FP32 for the scalar stages, so the TFLOPS mean something.
 - Precision table: max error per stage, fp32 → fp16 → tensor cores with fp16 P, against the matching reference.

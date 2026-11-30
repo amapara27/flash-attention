@@ -11,8 +11,8 @@ help:            ## list targets
 ext:             ## build + install the fa2 PyTorch extension (kernels/fa2.cuh)
 	PATH=$(dir $(abspath $(PY))):$$PATH uv pip install --python $(PY) --no-build-isolation -e python
 
-test: ext        ## pytest: every head dim, dtype, tile and shape against fp64 references
-	$(PY) -m pytest tests -q
+test: ext        ## pytest suite, if present locally (tests/ isn't published)
+	@if [ -d tests ]; then $(PY) -m pytest tests -q; else echo "no tests/ directory - skipping"; fi
 
 fixtures:        ## PyTorch test cases -> fp64 CPU references for the stage harness
 	cd reference && ../$(PY) dump_trace.py
@@ -46,7 +46,7 @@ charts:          ## all charts, light + dark
 	cd $(BENCH) && ../$(PY) make_charts.py
 
 diagrams:        ## README diagrams (SVG)
-	python3 docs/diagrams/make_diagrams.py
+	python3 assets/diagrams/make_diagrams.py
 
 all:             ## everything, from scratch, with environment capture and clock telemetry (~3-4 h)
 	bash $(BENCH)/run_all.sh

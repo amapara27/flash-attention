@@ -1,10 +1,10 @@
-"""README diagrams -> docs/diagrams/<name>_<light|dark>.svg
+"""README diagrams -> assets/diagrams/<name>_<light|dark>.svg
 
   dataflow      one K/V tile through the memory hierarchy (with the per-tile loop)
   verification  reference -> gate -> profile, with the FAIL path
   ladder        the optimisation stages, coloured by outcome
 
-usage: python docs/diagrams/make_diagrams.py        (standard library only)
+usage: python assets/diagrams/make_diagrams.py        (standard library only)
 Palette matches benchmarks/make_charts.py: slate neutrals, orange = tensor cores, green = pass / faster, red = slower.
 """
 from pathlib import Path
@@ -207,9 +207,10 @@ def ladder(theme):
         ("s8", 1, 2, "8 · Double buffering", "2.74 ms · 1.39×", "dark"),
         ("s9", 2, 2, "9 · WMMA QKᵀ", "2.66 ms · 1.03×", "dark"),
         ("s10", 3, 2, "10 · mma.sync", "both matmuls on tensor cores", "dark"),
-        ("s11", 3, 3, "11 · Skip-aware prefetch", "final FA2 kernel", "dark"),
-        ("s12", 2, 3, "12 · ldmatrix", "work in progress", "wip"),
-        ("s13", 1, 3, "13 · Swizzled smem", "work in progress", "wip"),
+        ("s11", 3, 3, "11 · Skip-aware prefetch", "masked tiles never loaded", "dark"),
+        ("s12", 2, 3, "12 · Diagonal-only mask", "mask only where needed", "dark"),
+        ("s13", 1, 3, "13 · ldmatrix", "work in progress", "wip"),
+        ("s14", 0, 3, "14 · Swizzled smem", "work in progress", "wip"),
     ]
     for s in stages:
         d.node(*s)
