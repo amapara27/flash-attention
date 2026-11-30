@@ -21,6 +21,8 @@ Times are Nsight Compute durations with the clock locked to base, for the best t
 - **Profiling.** Nsight Compute, clocks locked to base, caches flushed, 1 warmup launch skipped and the median of 5
   profiled launches, the same 69 metrics (`benchmarks/metrics.txt`) for every configuration.
 - **Wall time.** CUDA events at boost clocks, 3 separate processes × median of 50 launches, median of the three.
+- **Run to run.** Two complete profiling runs agreed to within 1% on every hardware counter and within 5% on
+  duration, so a time difference smaller than about 5% between stages isn't treated as real.
 - **TFLOPS** count useful work only: 4·N²·d·H, halved for causal.
 - **Tiles.** B_r ∈ {16, 32, 64, 128} × B_c ∈ {16, 32, 64}, minus anything over 48 KB of static shared memory.
 
@@ -30,26 +32,26 @@ Times are Nsight Compute durations with the clock locked to base, for the best t
 
 | # | Stage | What it does | A: 1 head, causal | B: 4 heads, causal |
 |---|---|---|---:|---:|
-| 1 | [Tiled](#1--tiled) | The first correct kernel: online softmax, one thread per query row | 3.42 ms¹ | — |
-| 2 | [Causal mask](#2--causal-mask) | Hide future keys | 8.82 ms | — |
-| 3 | [Tile skipping](#3--tile-skipping) | Don't compute tiles that are entirely in the future | 7.39 ms | — |
-| 4 | [Multi-head](#4--multi-head) | Run every head and batch in one launch | 7.64 ms | 18.20 ms |
-| 5 | [S in registers](#5--s-in-registers) | Keep the scores in registers instead of local memory | 3.05 ms | 4.55 ms |
-| 6 | [Warp partitioning](#6--warp-partitioning) | Two threads per row instead of one | 2.70 ms | 5.26 ms |
-| 7 | [fp16 storage](#7--fp16-storage) | Store Q, K, V in half precision | 2.16 ms | 3.80 ms |
-| 8 | [Double buffering](#8--double-buffering) | Load the next tile while computing this one | 1.02 ms | 2.74 ms |
-| 9 | [WMMA](#9--wmma-tensor-cores-for-qkᵀ) | First matmul on tensor cores | 0.82 ms | 2.66 ms |
-| 10 | [mma.sync](#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores, softmax in registers | ² | ² |
-| 11 | [Skip-aware prefetch](#11--skip-aware-prefetch) | Never load a tile that will be skipped | ² | ² |
-| 12 | [Diagonal-only masking](#12--diagonal-only-masking) | Only mask the tiles that cross the diagonal | ² | ² |
+| 1 | [Tiled](#1--tiled) | The first correct kernel: online softmax, one thread per query row | 3.43 ms¹ | — |
+| 2 | [Causal mask](#2--causal-mask) | Hide future keys | 8.83 ms | — |
+| 3 | [Tile skipping](#3--tile-skipping) | Don't compute tiles that are entirely in the future | 7.40 ms | — |
+| 4 | [Multi-head](#4--multi-head) | Run every head and batch in one launch | 7.65 ms | 18.19 ms |
+| 5 | [S in registers](#5--s-in-registers) | Keep the scores in registers instead of local memory | 3.07 ms | 4.60 ms |
+| 6 | [Warp partitioning](#6--warp-partitioning) | Two threads per row instead of one | 2.72 ms | 5.11 ms |
+| 7 | [fp16 storage](#7--fp16-storage) | Store Q, K, V in half precision | 2.16 ms | 3.83 ms |
+| 8 | [Double buffering](#8--double-buffering) | Load the next tile while computing this one | 1.03 ms | 2.86 ms |
+| 9 | [WMMA](#9--wmma-tensor-cores-for-qkᵀ) | First matmul on tensor cores | 0.831 ms | 2.73 ms |
+| 10 | [mma.sync](#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores, softmax in registers | 0.351 ms | 1.07 ms |
+| 11 | [Skip-aware prefetch](#11--skip-aware-prefetch) | Never load a tile that will be skipped | 0.342 ms | 1.01 ms |
+| 12 | [Diagonal-only masking](#12--diagonal-only-masking) | Only mask the tiles that cross the diagonal | 0.340 ms | 0.995 ms |
 
-¹ Stage 1 has no causal mask; this is A0 (non-causal). ² Profiled in the current run; filled in when it finishes.
+¹ Stage 1 has no causal mask; this is A0 (non-causal).
 
 ---
 
 ## 1 · Tiled
 
-The first complete FlashAttention-2 forward: correct, and leaving almost the whole GPU idle. **3.42 ms (A0).**
+The first complete FlashAttention-2 forward: correct, and leaving almost the whole GPU idle. **3.43 ms (A0).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -68,7 +70,7 @@ O_acc[v] *= corr;
 ```
 
 **What the profiler showed** (128×32): 8.3% of the GPU's warp slots in use, 0.42 waves (32 blocks for 38 SMs), and
-134 MB of local-memory traffic, because the score array `S[]` didn't fit in registers. DRAM read only 3.2 MB, which
+134 MB of local-memory traffic, because the score array `S[]` didn't fit in registers. DRAM read only 3.3 MB, which
 is Q, K and V once; everything else came from L2.
 
 - 4,096 threads on a chip that holds about 58,000.
@@ -82,7 +84,7 @@ is Q, K and V once; everything else came from L2.
 
 ## 2 · Causal mask
 
-Hiding future keys made the kernel **2.6× slower**, and the mask itself wasn't the reason. **8.82 ms (A).**
+Hiding future keys made the kernel **2.6× slower**, and the mask itself wasn't the reason. **8.83 ms (A).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -120,7 +122,7 @@ Those reloads are also 8-way bank conflicts, because each lane reads its own row
 ## 3 · Tile skipping
 
 Skipping tiles that are entirely in the future halved the work and, at the best tile from before, **saved 0%**.
-**7.39 ms (A), 1.19× at a smaller tile.**
+**7.40 ms (A), 1.19× at a smaller tile.**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -135,7 +137,7 @@ bool skip = causal && lowest_kidx > highest_qidx;
 if (skip) continue;
 ```
 
-**What the profiler showed.** Instructions and FMAs halved, but at 128×32 the time didn't move (8.82 → 8.78 ms).
+**What the profiler showed.** Instructions and FMAs halved, but at 128×32 the time didn't move (8.83 → 8.79 ms).
 There are 32 blocks for 38 SMs, so every block has its own SM, and the last block (the bottom rows) needs every tile
 anyway. The kernel ends when its slowest block does. At 64×32 there are 64 blocks, some SMs run two, and the shorter
 blocks finally help: −20%.
@@ -149,7 +151,7 @@ from many small blocks.
 
 ## 4 · Multi-head
 
-One launch now covers every head and batch, which made this the real baseline. **18.20 ms (B).**
+One launch now covers every head and batch, which made this the real baseline. **18.19 ms (B).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -172,7 +174,7 @@ grid grew from 0.42 to 1.68 waves. Each instruction waited 20.4 cycles on averag
 
 ## 5 · S in registers
 
-The biggest jump in the ladder, **4.0×**, and mostly by accident. **4.55 ms (B).**
+The biggest jump in the ladder, **4.0×**, and mostly by accident. **4.60 ms (B).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -210,7 +212,7 @@ shared-memory stalls fell by 12.9 cycles per instruction, local-memory stalls by
 
 ## 6 · Warp partitioning
 
-Doubling the threads per row doubled occupancy and made four heads **16% slower**. **5.26 ms (B).**
+Doubling the threads per row doubled occupancy and made four heads **11% slower**. **5.11 ms (B).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -228,17 +230,17 @@ S[col] += __shfl_xor_sync(__activemask(), S[col], 1);   // add the partner's hal
 
 | | stage 5 | stage 6 |
 |---|---:|---:|
-| Achieved occupancy | 15.3% | **28.6%** |
-| Issue-slot use | 34.6% | 33.1% |
+| Achieved occupancy | 15.2% | **28.4%** |
+| Issue-slot use | 34.5% | 33.1% |
 | Bank-conflict rate | 17.3% | **53.0%** |
-| Shared-memory queue full (cycles/instruction) | 0.37 | **4.08** |
-| Time | 4.55 ms | **5.26 ms** |
+| Shared-memory queue full (cycles/instruction) | 0.38 | **4.08** |
+| Time | 4.60 ms | **5.11 ms** |
 
 
 **Why.** The two threads' halves of a row are 32 floats apart. 32 floats is 128 bytes, exactly one lap of the 32
 shared-memory banks, so both halves map to the same bank and what used to be a free broadcast became a 2-way
 conflict. The extra warps then queued on the same shared-memory pipe. It did help where stage 5 had half-empty warps:
-16×16 went from 26.6 to 13.3 ms.
+16×16 went from 26.7 to 13.4 ms.
 
 **Lesson.** More occupancy doesn't help if the extra warps can't issue.
 
@@ -246,7 +248,7 @@ conflict. The extra warps then queued on the same shared-memory pipe. It did hel
 
 ## 7 · fp16 storage
 
-Half-precision storage helped, and not for the reason you'd guess: it fixed the bank conflicts. **3.80 ms (B), 1.38×.**
+Half-precision storage helped, and not for the reason you'd guess: it fixed the bank conflicts. **3.83 ms (B), 1.33×.**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -261,7 +263,7 @@ float P = exp2f(S[col] - m_new);
 ```
 
 **What the profiler showed** (B, 128×32): conflicts 53% → **16%**, shared-memory queue stalls 4.08 → 0.04, issue-slot
-use 33% → **72%**. In fp16 a half-row is 64 bytes, so stage 6's two halves now land 16 banks apart. DRAM traffic
+use 33% → **71%**. In fp16 a half-row is 64 bytes, so stage 6's two halves now land 16 banks apart. DRAM traffic
 halved too, but DRAM was never above 3% busy, so that didn't matter. Instruction count actually rose, from the
 half → float conversions.
 
@@ -273,8 +275,8 @@ half → float conversions.
 
 ## 8 · Double buffering
 
-Loading the next tile while computing this one hid global-memory latency almost completely. **2.74 ms (B),
-1.02 ms (A).**
+Loading the next tile while computing this one hid global-memory latency almost completely. **2.86 ms (B),
+1.03 ms (A).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -288,7 +290,7 @@ __pipeline_commit();
 __pipeline_wait_prior(1);   // everything but the newest copy has landed: tile i is ready
 ```
 
-**What the profiler showed** (B, 64×16): stalls waiting on global memory fell from 1.27 to 0.055 cycles per
+**What the profiler showed** (B, 64×16): stalls waiting on global memory fell from 1.26 to 0.055 cycles per
 instruction (−96%), and the schedulers issued in **81%** of cycles, the highest of the scalar kernels. One head gained
 most (2.1×), because it had the fewest warps to hide latency with.
 
@@ -301,7 +303,8 @@ four heads exactly 268,435,456 bytes of copies, twice what's needed. Fixed in st
 
 ## 9 · WMMA tensor cores for QKᵀ
 
-Tensor cores halved the arithmetic and bought **3%**. **2.66 ms (B), 0.82 ms (A).**
+Tensor cores halved the arithmetic and bought **5%** on four heads, within run-to-run noise. **2.73 ms (B),
+0.83 ms (A).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -324,7 +327,7 @@ output; `compute-sanitizer --tool racecheck` confirmed about 10,000 hazards. Onl
 | | stage 8 | stage 9 |
 |---|---:|---:|
 | FMAs executed | 4.34 G | **2.17 G** |
-| Tensor-pipe use | 0% | 3.6% |
+| Tensor-pipe use | 0% | 3.7% |
 | Bank-conflict rate | 25% | **61%** |
 
 **Why so little.** P·V, the other half of the work, was still scalar, and every score now made a round trip through
@@ -336,8 +339,8 @@ shared memory with conflicting row reads.
 
 ## 10 · mma.sync: both matmuls on tensor cores
 
-Both matmuls on tensor cores, the softmax on the accumulator registers, and S never leaves registers. *(numbers from
-the current profile run)*
+Both matmuls on tensor cores, the softmax on the accumulator registers, and S never leaves registers.
+**1.07 ms (B), 0.351 ms (A): 2.6× and 2.4×**, the second-biggest step in the ladder.
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -366,14 +369,37 @@ mma_16816(O_acc[v], p, b0, b1);
 **Precision.** Rounding P to fp16 for the second matmul (as FA2 does) costs up to 2.8e-4 by itself; the gate
 tolerance is twice that, measured per fixture.
 
-**Numbers / lesson:** *(from the current profile run)*
+**Numbers** (B; stage 9 at its best tile 32×16, stage 10 at its best tile 64×64):
+
+| | stage 9 | stage 10 |
+|---|---:|---:|
+| Instructions executed | 232 M | **44 M** |
+| fp32 FMAs | 2.17 G | **7.4 M** |
+| Tensor-pipe use | 3.7% | **18.2%** |
+| Shared-memory load instructions | 21.6 M | **8.0 M** |
+| Bank-conflict rate | 61% | **75%** |
+| Issue-slot use | 51% | **24%** |
+| Top stall: shared-memory queue full (cycles/instruction) | 0.85 | **3.37** |
+| Time | 2.73 ms | **1.07 ms** |
+
+5× fewer instructions bought 2.6×, not 5×. The schedulers now issue in only a quarter of cycles, and the biggest
+stall is the shared-memory queue. Each K fragment load has 8 lanes reading the same column of 8 different rows, and
+with 64 halves per row the rows are 128 bytes apart, one full lap of the banks, so the 8 lanes hit one bank (the V
+gather is 4-way for the same reason). On average a shared load takes 4.3 passes where a conflict-free one takes 1. It's 29% of the card's fp16 tensor peak.
+
+The best tile also grew back, from 32×16 to 64×64. S in mma fragments costs a fixed number of registers per 8 keys
+(126 at 64×64), not the per-row arrays that made B_c = 64 spill in the scalar stages, and a bigger tile reloads K/V
+fewer times.
+
+**Lesson.** Moving the math to tensor cores moves the bottleneck to feeding them. The fragment loads are the next
+target, and `ldmatrix` and a swizzled layout (stages 13–14) are the standard fix.
 
 </details>
 
 ## 11 · Skip-aware prefetch
 
-Causal blocks stop at the diagonal, so tiles that would be skipped are never loaded. *(numbers from the current
-profile run)*
+Causal blocks stop at the diagonal, so tiles that would be skipped are never loaded. Half the K/V copies, **5%
+faster on four heads**. **1.01 ms (B), 0.342 ms (A).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -390,14 +416,29 @@ for (int iter = 0; iter < n_tiles; ++iter) {
 Output is bit-identical to stage 10. The prediction to check: causal K/V traffic halves, and the time drops only if
 stage 10 was still waiting on loads.
 
-**Numbers / lesson:** *(from the current profile run)*
+**Numbers** (B, 64×64):
+
+| | stage 10 | stage 11 |
+|---|---:|---:|
+| `cp.async` bytes | 268,435,456 | **136,314,880** |
+| L2 traffic | 279 MB | **147 MB** |
+| Instructions executed | 44.1 M | **35.3 M** |
+| Waiting on global memory (cycles/instruction) | 0.66 | 0.68 |
+| Time | 1.066 ms | **1.009 ms** |
+
+The copies dropped to 65/128 of stage 10's: block i now loads tiles 0 to i, and the diagonal tile is still loaded.
+That fixes the bug stage 8's counters found. Waiting on global memory didn't change, so stage 10 wasn't stalled on
+those loads; the gain is the instructions and L2 traffic they cost. One head gained 2.6%. Non-causal (A0) didn't
+change (0.438 → 0.439 ms), which it shouldn't: there's nothing to skip.
+
+**Lesson.** A load whose latency is already hidden still costs instructions and bandwidth.
 
 </details>
 
 ## 12 · Diagonal-only masking
 
-Only tiles that cross the diagonal, or run past the end of the sequence, pay for the per-element mask. *(numbers from
-the current profile run)*
+Only tiles that cross the diagonal, or run past the end of the sequence, pay for the per-element mask. 8% fewer
+instructions and **no measurable speedup**. **0.995 ms (B), 0.340 ms (A).**
 
 <details>
 <summary>Profile, change, numbers, lesson</summary>
@@ -413,7 +454,24 @@ bool needs_mask = ((iter + 1) * B_c > N)                                   // ra
 
 FlashAttention-2 does this; this kernel didn't for ten stages, because the output was always right.
 
-**Numbers / lesson:** *(from the current profile run)*
+**Numbers** (64×64):
+
+| | stage 11 | stage 12 |
+|---|---:|---:|
+| Instructions executed, B | 35.3 M | **32.5 M** |
+| Issue-slot use, B | 20.8% | 19.1% |
+| Shared-memory queue full, B (cycles/instruction) | 4.71 | 5.05 |
+| Time, B | 1.009 ms | 0.995 ms |
+| Time, A | 0.342 ms | 0.342 ms |
+| Time, A0 (non-causal) | 0.439 ms | 0.441 ms |
+
+Output is bit-identical to stage 11 on all 84 checks. The instructions went away (−8% causal, −6.5% non-causal,
+where only the ragged last tile needs the bounds check now), but the time moved by about 1%, within noise either
+way. The schedulers were issuing in only a fifth of cycles, so they had room for those instructions; the warps were
+queued on shared memory, and that queue got slightly longer.
+
+**Lesson.** Cutting instructions only helps when issuing them is the bottleneck. Here it's the shared-memory pipe,
+which is what stages 13–14 go after.
 
 </details>
 
@@ -430,20 +488,20 @@ peaks at 166 per thread.
 <details>
 <summary>Against PyTorch SDPA's FlashAttention-2 (same process, same tensors)</summary>
 
-B = 1, H = 8; ratio is SDPA's time over ours (below 1 means SDPA is faster). From `results/sdpa_compare.csv`.
+B = 1, H = 8; the ratio is SDPA's time over ours (below 1 means SDPA is faster). From `results/sdpa_compare.csv`.
 
-| head dim | dtype | causal | N = 1024 | N = 4096 |
-|---|---|---|---:|---:|
-| 32 | fp16 | no | 0.93 | 0.69 |
-| 32 | fp16 | yes | 0.98 | 0.74 |
-| 64 | fp16 | no | 0.79 | 0.51 |
-| 64 | fp16 | yes | 0.70 | 0.54 |
-| 128 | fp16 | no | 0.50 | 0.49 |
-| 128 | fp16 | yes | 0.51 | 0.46 |
-| 64 | bf16 | yes | 0.80 | 0.57 |
+| head dim | causal | fp16, N = 1024 | fp16, N = 4096 | bf16, N = 1024 | bf16, N = 4096 |
+|---|---|---:|---:|---:|---:|
+| 32 | no | 1.08 | 0.72 | 1.32 | 0.72 |
+| 32 | yes | 1.53 | 0.77 | 1.48 | 0.77 |
+| 64 | no | 0.78 | 0.50 | 0.78 | 0.51 |
+| 64 | yes | 0.82 | 0.56 | 0.81 | 0.56 |
+| 128 | no | 0.52 | 0.49 | 0.57 | 0.49 |
+| 128 | yes | 0.54 | 0.46 | 0.52 | 0.47 |
 
-Errors against fp64 match SDPA's to within rounding in every configuration. The gap grows with head dim; it's the
-shared-memory fragment loads that `ldmatrix` and swizzling address.
+SDPA is faster everywhere except head dim 32 at N = 1024, the smallest problem here, where both take under 0.1 ms.
+Errors against fp64 match SDPA's to within rounding in every configuration. The gap grows with head dim, because the
+fragment loads from shared memory grow with it, and those are what `ldmatrix` and swizzling address.
 
 </details>
 
@@ -456,8 +514,18 @@ ncu ms for every B_r × B_c. — means not run (over 48 KB of shared memory, or 
 
 | Stage | 16×16 | 16×32 | 16×64 | 32×16 | 32×32 | 32×64 | 64×16 | 64×32 | 64×64 | 128×16 | 128×32 | 128×64 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 14.37 | 27.96 | 53.45 | 8.22 | 8.06 | 15.93 | 5.01 | 4.88 | 4.81 | 3.64 | **3.42** | — |
-| 2 | 14.41 | 28.03 | 53.17 | 8.25 | 8.57 | 15.98 | 5.03 | 4.89 | 4.84 | 3.66 | **3.44** | — |
+| 1 | 14.41 | 28.10 | 55.10 | 8.26 | 8.08 | 15.97 | 5.02 | 4.89 | 4.82 | 3.65 | **3.43** | — |
+| 2 | 14.48 | 28.12 | 55.28 | 8.27 | 8.11 | 16.01 | 5.04 | 4.90 | 4.85 | 3.67 | **3.45** | — |
+| 3 | 14.45 | 28.05 | 53.30 | 8.24 | 8.10 | 15.92 | 5.03 | 4.89 | 4.84 | 3.66 | **3.44** | — |
+| 4 | 14.52 | 28.24 | 53.96 | 8.32 | 8.17 | 16.09 | 5.07 | 4.93 | 4.87 | 3.68 | **3.47** | — |
+| 5 | 14.57 | 24.40 | 48.18 | 7.93 | 7.79 | 16.85 | 4.55 | 4.47 | 5.69 | 3.14 | **2.92** | — |
+| 6 | 7.52 | 11.90 | 21.47 | 4.48 | 4.26 | 7.49 | 2.88 | **2.69** | 2.75 | 2.94 | 2.74 | — |
+| 7 | 7.01 | 6.94 | 14.80 | 4.01 | 3.94 | 5.40 | 2.55 | 2.43 | 3.79 | 2.28 | **2.13** | 3.10 |
+| 8 | 1.53 | 2.46 | 9.47 | 1.48 | 1.33 | 4.76 | 1.47 | 1.31 | 2.36 | 1.54 | **1.31** | 2.42 |
+| 9 | **1.185** | 1.902 | 3.530 | 1.189 | 1.423 | 2.347 | 1.186 | 1.384 | — | 1.293 | 1.441 | — |
+| 10 | 0.552 | 0.817 | 1.239 | 0.504 | 0.490 | 0.571 | 0.481 | 0.459 | 0.456 | 0.497 | 0.457 | **0.438** |
+| 11 | 0.554 | 0.817 | 1.239 | 0.503 | 0.489 | 0.571 | 0.481 | 0.460 | 0.457 | 0.497 | 0.456 | **0.439** |
+| 12 | 0.554 | 0.834 | 1.240 | 0.502 | 0.491 | 0.566 | 0.480 | 0.457 | 0.462 | 0.498 | 0.456 | **0.441** |
 
 </details>
 
@@ -466,14 +534,17 @@ ncu ms for every B_r × B_c. — means not run (over 48 KB of shared memory, or 
 
 | Stage | 16×16 | 16×32 | 16×64 | 32×16 | 32×32 | 32×64 | 64×16 | 64×32 | 64×64 | 128×16 | 128×32 | 128×64 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 2 | 18.02 | 31.67 | 58.93 | 11.99 | 11.98 | 21.43 | 9.11 | 9.27 | 9.81 | 8.85 | **8.82** | — |
-| 3 | 15.91 | 16.62 | 24.13 | 10.62 | 10.58 | 12.14 | 7.44 | **7.39** | 7.47 | 8.84 | 8.78 | — |
-| 4 | 16.93 | 18.02 | 26.23 | 11.11 | 11.07 | 12.83 | 7.68 | **7.64** | 7.74 | 8.96 | 8.95 | — |
-| 5 | 14.13 | 15.26 | 23.66 | 7.73 | 7.90 | 9.74 | 4.48 | 4.53 | 5.64 | 3.07 | **3.05** | — |
-| 6 | 7.13 | 7.91 | 11.43 | 4.04 | 4.19 | 4.69 | **2.70** | 2.75 | 2.73 | 2.91 | 2.81 | — |
-| 7 | 7.03 | 7.35 | 8.14 | 4.05 | 4.17 | 5.37 | 2.61 | 2.54 | 3.76 | 2.30 | **2.15** | 3.07 |
-| 8 | 1.18 | 1.85 | 5.50 | **1.02** | 1.23 | 3.30 | 1.05 | 1.26 | 2.27 | 1.37 | 1.33 | 2.37 |
-| 9 | 0.93 | 1.36 | 2.39 | **0.82** | 0.95 | 1.71 | 0.94 | 1.07 | — | 1.28 | 1.45 | — |
+| 2 | 18.11 | 31.81 | 58.98 | 12.02 | 12.00 | 21.48 | 9.12 | 9.33 | 9.82 | 8.86 | **8.83** | — |
+| 3 | 15.95 | 16.69 | 24.19 | 10.65 | 10.60 | 12.18 | 7.46 | **7.40** | 7.51 | 8.85 | 8.79 | — |
+| 4 | 17.47 | 18.58 | 26.39 | 11.14 | 11.12 | 13.46 | 7.70 | **7.65** | 7.80 | 8.98 | 9.58 | — |
+| 5 | 14.19 | 15.31 | 24.41 | 7.75 | 7.90 | 9.75 | 4.50 | 4.55 | 5.65 | 3.07 | **3.07** | — |
+| 6 | 7.16 | 7.94 | 11.46 | 4.06 | 4.20 | 4.71 | **2.72** | 2.76 | 2.75 | 2.93 | 2.83 | — |
+| 7 | 7.06 | 7.38 | 8.19 | 4.07 | 4.19 | 5.91 | 2.62 | 2.54 | 3.78 | 2.31 | **2.16** | 3.08 |
+| 8 | 1.208 | 1.869 | 5.523 | **1.032** | 1.248 | 3.337 | 1.054 | 1.274 | 2.283 | 1.376 | 1.338 | 2.389 |
+| 9 | 0.949 | 1.379 | 2.389 | **0.831** | 0.958 | 1.727 | 0.950 | 1.085 | — | 1.299 | 1.470 | — |
+| 10 | 0.499 | 0.678 | 1.001 | 0.419 | 0.360 | 0.451 | 0.415 | 0.370 | **0.351** | 0.521 | 0.462 | 0.438 |
+| 11 | 0.483 | 0.523 | 0.728 | 0.404 | 0.343 | 0.401 | 0.412 | 0.362 | **0.342** | 0.524 | 0.462 | 0.439 |
+| 12 | 0.476 | 0.523 | 0.729 | 0.396 | **0.340** | 0.406 | 0.401 | 0.354 | 0.342 | 0.517 | 0.451 | 0.444 |
 
 </details>
 
@@ -482,12 +553,15 @@ ncu ms for every B_r × B_c. — means not run (over 48 KB of shared memory, or 
 
 | Stage | 16×16 | 16×32 | 16×64 | 32×16 | 32×32 | 32×64 | 64×16 | 64×32 | 64×64 | 128×16 | 128×32 | 128×64 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 4 | 34.53 | 48.35 | 83.60 | 23.11 | 23.86 | 35.52 | 19.00 | 18.55 | 21.04 | 21.19 | **18.20** | — |
-| 5 | 26.56 | 39.49 | 75.69 | 12.51 | 13.96 | 25.78 | 5.94 | 6.92 | 10.32 | 4.62 | **4.55** | — |
-| 6 | 13.30 | 20.38 | 36.54 | 6.95 | 7.76 | 12.83 | 5.76 | 5.65 | 5.77 | 5.60 | **5.26** | — |
-| 7 | 9.43 | 12.51 | 20.44 | 4.75 | 6.14 | 9.65 | **3.80** | 4.40 | 5.64 | 4.08 | 4.03 | 6.45 |
-| 8 | 3.43 | 4.77 | 17.95 | 3.11 | 3.28 | 9.34 | **2.73** | 2.97 | 5.37 | 3.52 | 2.93 | 5.53 |
-| 9 | 3.06 | 4.38 | 7.95 | **2.66** | 3.12 | 4.67 | 2.73 | 3.19 | — | 3.18 | 3.80 | — |
+| 4 | 35.72 | 49.60 | 85.47 | 23.33 | 25.49 | 35.31 | 21.13 | 20.20 | 21.24 | 21.77 | **18.19** | — |
+| 5 | 26.72 | 40.59 | 75.86 | 12.55 | 14.07 | 27.10 | 5.99 | 7.00 | 10.34 | 4.67 | **4.60** | — |
+| 6 | 13.42 | 20.55 | 36.76 | 6.98 | 7.77 | 13.07 | 5.79 | 6.24 | 5.79 | 5.69 | **5.11** | — |
+| 7 | 9.46 | 12.50 | 20.58 | 4.86 | 6.08 | 9.76 | **3.83** | 4.47 | 5.72 | 4.15 | 4.10 | 6.52 |
+| 8 | 3.53 | 4.84 | 18.15 | 3.08 | 3.30 | 9.49 | **2.86** | 3.03 | 5.41 | 3.58 | 2.93 | 5.58 |
+| 9 | 3.10 | 4.43 | 7.96 | **2.73** | 3.19 | 4.73 | 2.80 | 3.26 | — | 3.20 | 3.55 | — |
+| 10 | 1.525 | 1.911 | 3.390 | 1.122 | 1.176 | 1.426 | 1.095 | 1.073 | **1.066** | 1.232 | 1.121 | 1.152 |
+| 11 | 1.251 | 1.525 | 2.406 | 1.033 | 1.037 | 1.150 | 1.033 | 1.037 | **1.009** | 1.267 | 1.089 | 1.072 |
+| 12 | 1.229 | 1.491 | 2.374 | 1.061 | 1.048 | 1.169 | 1.059 | 1.050 | **0.995** | 1.268 | 1.075 | 1.055 |
 
 </details>
 
@@ -505,10 +579,12 @@ From `benchmarks/results/precision.csv`.
 </details>
 
 <details>
-<summary>The best tile shrinks as the kernel improves</summary>
+<summary>The best tile shrinks, then grows back</summary>
 
-128×32 wins in the early stages; 32×16 or 64×16 at the end. Once each tile is cheap, more blocks (and so better load
-balance across the causal triangle) matter more than reuse per block. B_c = 64 is never competitive after stage 5
-because of register pressure.
+128×32 wins in the scalar stages, then 32×16 or 64×16 by stages 7–9. Once each tile is cheap, more blocks (and so
+better load balance across the causal triangle) matter more than reuse per block, and B_c = 64 isn't competitive in
+the scalar stages because the per-row score array needs too many registers. With `mma.sync` (stages 10–12) the scores
+live in fixed-size fragments, registers stop growing with B_c, and 64×64 wins on causal (128×64 non-causal): fewer
+K/V reloads per query, half the L2 traffic of 32×32.
 
 </details>

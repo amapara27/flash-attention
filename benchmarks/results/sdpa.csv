@@ -1,0 +1,7 @@
+impl,workload,fixture,causal,wall_ms,tflops,max_err
+sdpa_flash,A0,single_4096,0,0.1781,24.11,5.764e-05
+naive_pytorch,A0,single_4096,0,0.6858,6.26,2.168e-04
+sdpa_flash,A,single_4096,1,0.1792,11.98,5.164e-04
+naive_pytorch,A,single_4096,1,1.2492,1.72,1.241e-03
+sdpa_flash,B,batch4_4096,1,0.4043,21.25,9.565e-04
+naive_pytorch,B,batch4_4096,1,4.3228,1.99,1.257e-03

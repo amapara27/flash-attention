@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="560" viewBox="0 0 1220 560" font-family="DejaVu Sans, Verdana, Segoe UI, Helvetica, Arial, sans-serif">
-<rect width="1220" height="560" rx="14" fill="#f8fafc"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="560" viewBox="0 0 1640 560" font-family="DejaVu Sans, Verdana, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="1640" height="560" rx="14" fill="#f8fafc"/>
 <defs><marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker></defs>
-<text x="44" y="52" font-size="15" fill="#0f172a" text-anchor="start" font-weight="bold">Where the bytes live</text>
-<text x="44" y="72" font-size="12" fill="#64748b" text-anchor="start" font-weight="normal">RTX 3060 Ti</text>
-<path d="M220.0,108 L220.0,108 L281.36,226 L158.64,226 Z" fill="#f47230"/>
-<text x="220" y="187.0" font-size="14" fill="#ffffff" text-anchor="middle" font-weight="bold">SRAM</text>
-<text x="220" y="205.0" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="normal">on chip</text>
+<text x="285.0" y="52" font-size="15" fill="#0f172a" text-anchor="middle" font-weight="bold">Where the bytes live</text>
+<text x="285.0" y="72" font-size="12" fill="#64748b" text-anchor="middle" font-weight="normal">RTX 3060 Ti</text>
+<path d="M220.0,108 L220.0,108 L281.36,226 L158.64,226 Z" fill="#e0a800"/>
+<text x="220" y="187.0" font-size="14" fill="#0f172a" text-anchor="middle" font-weight="bold">SRAM</text>
+<text x="220" y="205.0" font-size="11" fill="#0f172a" text-anchor="middle" font-weight="normal">on chip</text>
 <line x1="254.68" y1="167.0" x2="293.36" y2="167.0" stroke="#cbd5e1" stroke-width="1.5"/>
 <text x="299.36" y="165.0" font-size="14" fill="#0f172a" text-anchor="start" font-weight="bold">~8 TB/s</text>
 <text x="299.36" y="183.0" font-size="11.5" fill="#64748b" text-anchor="start" font-weight="normal">~4.9 MB · shared memory + L1</text>
@@ -22,12 +22,12 @@
 <text x="430.4" y="417.0" font-size="14" fill="#0f172a" text-anchor="start" font-weight="bold">~32 GB/s</text>
 <text x="430.4" y="435.0" font-size="11.5" fill="#64748b" text-anchor="start" font-weight="normal">system memory</text>
 <line x1="570" y1="40" x2="570" y2="520" stroke="#cbd5e1" stroke-width="1"/>
-<text x="610" y="52" font-size="15" fill="#0f172a" text-anchor="start" font-weight="bold">How FlashAttention-2 walks the tiles</text>
-<text x="610" y="72" font-size="12" fill="#64748b" text-anchor="start" font-weight="normal">Each thread block owns one Q block; K and V stream past it</text>
+<text x="890.0" y="52" font-size="15" fill="#0f172a" text-anchor="middle" font-weight="bold">How FlashAttention-2 walks the tiles</text>
+<text x="890.0" y="72" font-size="12" fill="#64748b" text-anchor="middle" font-weight="normal">Each thread block owns one Q block; K and V stream past it</text>
 <rect x="760" y="126" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="786" y="126" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="812" y="126" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
-<rect x="838" y="126" width="23" height="19" rx="3" fill="#f47230" stroke="#1e293b" stroke-width="1.2"/>
+<rect x="838" y="126" width="23" height="19" rx="3" fill="#e0a800" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="864" y="126" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="890" y="126" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="916" y="126" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
@@ -41,19 +41,19 @@
 <rect x="650" y="212" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="234" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="256" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
-<rect x="650" y="278" width="23" height="19" rx="3" fill="#f47230" stroke="#1e293b" stroke-width="1.2"/>
+<rect x="650" y="278" width="23" height="19" rx="3" fill="#e0a800" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="300" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="322" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="344" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="366" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="650" y="388" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <text x="662" y="180" font-size="12.5" fill="#0f172a" text-anchor="middle" font-weight="bold">Q: N × d</text>
-<line x1="634" y1="190" x2="634" y2="404" stroke="#f47230" stroke-width="2" marker-end="url(#head)"/>
-<text x="624" y="300" font-size="11.5" fill="#f47230" font-weight="bold" text-anchor="middle" transform="rotate(-90 624 300)">outer: one Q block per thread block</text>
+<line x1="634" y1="190" x2="634" y2="404" stroke="#e0a800" stroke-width="2" marker-end="url(#head)"/>
+<text x="624" y="300" font-size="11.5" fill="#8a6100" font-weight="bold" text-anchor="middle" transform="rotate(-90 624 300)">outer: one Q block per thread block</text>
 <rect x="1110" y="190" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="1110" y="212" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="1110" y="234" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
-<rect x="1110" y="256" width="23" height="19" rx="3" fill="#f47230" stroke="#1e293b" stroke-width="1.2"/>
+<rect x="1110" y="256" width="23" height="19" rx="3" fill="#e0a800" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="1110" y="278" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="1110" y="300" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="1110" y="322" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
@@ -62,8 +62,8 @@
 <rect x="1110" y="388" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <text x="1122" y="180" font-size="12.5" fill="#0f172a" text-anchor="middle" font-weight="bold">V: N × d</text>
 <line x1="1150" y1="190" x2="1150" y2="404" stroke="#257de0" stroke-width="2" marker-end="url(#head)"/>
-<rect x="776" y="186" width="258" height="158" rx="14" fill="none" stroke="#f47230" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text x="1030" y="180" font-size="11" fill="#f47230" text-anchor="end" font-weight="bold">on chip</text>
+<rect x="776" y="186" width="258" height="158" rx="14" fill="none" stroke="#e0a800" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="1030" y="180" font-size="11" fill="#8a6100" text-anchor="end" font-weight="bold">on chip</text>
 <rect x="790" y="200" width="230" height="130" rx="12" fill="#1e293b"/>
 <text x="905.0" y="230" font-size="13" fill="#ffffff" text-anchor="middle" font-weight="bold">one fused step per tile</text>
 <text x="905.0" y="256" font-size="11.5" fill="#94a3b8" text-anchor="middle" font-weight="normal">S = Q·Kᵀ  (tensor cores)</text>
@@ -76,7 +76,7 @@
 <rect x="786" y="440" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="812" y="440" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="838" y="440" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
-<rect x="864" y="440" width="23" height="19" rx="3" fill="#f47230" stroke="#1e293b" stroke-width="1.2"/>
+<rect x="864" y="440" width="23" height="19" rx="3" fill="#e0a800" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="890" y="440" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="916" y="440" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
 <rect x="942" y="440" width="23" height="19" rx="3" fill="#ffffff" stroke="#1e293b" stroke-width="1.2"/>
@@ -85,5 +85,25 @@
 <text x="750" y="455" font-size="12.5" fill="#0f172a" text-anchor="end" font-weight="bold">O: N × d</text>
 <line x1="905.0" y1="346" x2="874" y2="434" stroke="#1e293b" stroke-width="1.8" marker-end="url(#head)"/>
 <text x="886" y="416" font-size="11.5" fill="#0f172a" text-anchor="start" font-weight="bold">written once, after the inner loop</text>
-<text x="44" y="542" font-size="11" fill="#64748b" text-anchor="start" font-weight="normal">Layout after Dao et al., FlashAttention (2022), Fig. 1. Bandwidths are approximate hardware figures for the RTX 3060 Ti.</text>
+<line x1="1210" y1="40" x2="1210" y2="520" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1425.0" y="52" font-size="15" fill="#0f172a" text-anchor="middle" font-weight="bold">What it buys</text>
+<text x="1425.0" y="72" font-size="12" fill="#64748b" text-anchor="middle" font-weight="normal">Causal, fp16, 4 heads, d = 64, N = 4096</text>
+<rect x="1260" y="130.0" width="72" height="300.0" rx="5" fill="#1e293b"/>
+<text x="1296.0" y="120.0" font-size="14" fill="#0f172a" text-anchor="middle" font-weight="bold">4.32 ms</text>
+<text x="1296.0" y="452" font-size="12" fill="#0f172a" text-anchor="middle" font-weight="bold">Naive</text>
+<text x="1296.0" y="468" font-size="12" fill="#0f172a" text-anchor="middle" font-weight="bold">PyTorch</text>
+<text x="1296.0" y="488" font-size="11.5" fill="#64748b" text-anchor="middle" font-weight="normal">278 MB</text>
+<rect x="1378" y="380.3938649738196" width="72" height="49.60613502618044" rx="5" fill="#e0a800"/>
+<text x="1414.0" y="370.3938649738196" font-size="14" fill="#0f172a" text-anchor="middle" font-weight="bold">0.71 ms</text>
+<text x="1414.0" y="452" font-size="12" fill="#0f172a" text-anchor="middle" font-weight="bold">This</text>
+<text x="1414.0" y="468" font-size="12" fill="#0f172a" text-anchor="middle" font-weight="bold">kernel</text>
+<text x="1414.0" y="488" font-size="11.5" fill="#64748b" text-anchor="middle" font-weight="normal">8 MB</text>
+<rect x="1496" y="402.45493721328944" width="72" height="27.54506278671053" rx="5" fill="#257de0"/>
+<text x="1532.0" y="392.45493721328944" font-size="14" fill="#0f172a" text-anchor="middle" font-weight="bold">0.40 ms</text>
+<text x="1532.0" y="452" font-size="12" fill="#0f172a" text-anchor="middle" font-weight="bold">PyTorch</text>
+<text x="1532.0" y="468" font-size="12" fill="#0f172a" text-anchor="middle" font-weight="bold">SDPA (FA2)</text>
+<text x="1532.0" y="488" font-size="11.5" fill="#64748b" text-anchor="middle" font-weight="normal">8 MB</text>
+<line x1="1250" y1="430" x2="1578" y2="430" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="1250" y="514" font-size="11" fill="#64748b" text-anchor="start" font-weight="normal">time per call · peak GPU memory</text>
+<text x="44" y="542" font-size="11" fill="#64748b" text-anchor="start" font-weight="normal">Layout after Dao et al., FlashAttention (2022), Fig. 1. Bandwidths are approximate hardware figures for the RTX 3060 Ti; times are measured (benchmarks/n_sweep.py).</text>
 </svg>

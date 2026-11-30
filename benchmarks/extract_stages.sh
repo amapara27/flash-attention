@@ -38,5 +38,5 @@ extract 10_mma               a623565 kernels/flash_attention_mma.cuh
 strip_todos 10_mma
 extract 11_skip_prefetch     d4ce342 kernels/flash_attention_mma.cuh
 strip_todos 11_skip_prefetch
-snapshot    12_diagonal_mask kernels/fa2_mma.cuh   # TODO: extract from the stage 12 commit
+extract 12_diagonal_mask     e7f72a2 kernels/fa2_mma.cuh
 strip_todos 12_diagonal_mask

@@ -1,0 +1,13 @@
+stage,dtype,checks,err_perf,err_vs_fp32_perf,err_ragged,err_vs_fp32_ragged,reference
+01_tiled,fp32,11,4.40e-07,4.40e-07,,,fp32 inputs
+02_causal_mask,fp32,22,5.36e-07,5.36e-07,,,fp32 inputs
+03_tile_skipping,fp32,22,5.36e-07,5.36e-07,,,fp32 inputs
+04_multihead,fp32,33,5.96e-07,5.96e-07,,,fp32 inputs
+05_s_registers,fp32,33,5.96e-07,5.96e-07,,,fp32 inputs
+06_warp_partitioning,fp32,33,5.96e-07,5.96e-07,,,fp32 inputs
+07_fp16_smem,fp16,36,8.35e-07,1.03e-03,,,fp16 inputs
+08_double_buffering,fp16,84,8.35e-07,1.03e-03,2.62e-05,2.42e-02,fp16 inputs
+09_wmma_qk,fp16,30,6.56e-07,1.03e-03,,,fp16 inputs
+10_mma,fp16,84,2.77e-04,1.03e-03,2.78e-04,2.43e-02,fp16 inputs + fp16 P
+11_skip_prefetch,fp16,84,2.77e-04,1.03e-03,2.78e-04,2.43e-02,fp16 inputs + fp16 P
+12_diagonal_mask,fp16,84,2.77e-04,1.03e-03,2.78e-04,2.43e-02,fp16 inputs + fp16 P

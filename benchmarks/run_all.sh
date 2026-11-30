@@ -44,7 +44,7 @@ trap 'kill $TELEMETRY 2>/dev/null; nvidia-smi -rgc >/dev/null 2>&1' EXIT
 
 step build            bash build_all.sh
 step "fa2 extension"  bash -c "cd .. && uv pip install --python .venv/bin/python --no-build-isolation -e python"
-step tests            "$PY" -m pytest ../tests -q -p no:cacheprovider
+[[ -d ../tests ]] && step tests "$PY" -m pytest ../tests -q -p no:cacheprovider   # local only (tests/ is not published)
 step gate             python3 run_gate.py
 step "sdpa (ladder)"  "$PY" sdpa_baseline.py
 step "fa2 vs sdpa"    "$PY" compare_sdpa.py

@@ -29,7 +29,7 @@ on an RTX 3060 Ti, one profiled optimization at a time, with every kernel, the b
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/overview_dark.svg">
-    <img width="900" alt="Left: the RTX 3060 Ti memory hierarchy as a pyramid, on-chip SRAM at about 8 TB/s and 4.9 MB, GDDR6 at 448 GB/s and 8 GB, CPU DRAM over PCIe 4.0 at about 32 GB/s. Right: FlashAttention-2's loop order, with one Q block per thread block as the outer loop, K and V tiles streamed through a fused on-chip step (QKᵀ on tensor cores, online softmax in registers, P·V on tensor cores) as the inner loop, and the output block written once after the inner loop." src="assets/diagrams/overview_light.svg">
+    <img width="1000" alt="Left: the RTX 3060 Ti memory hierarchy as a pyramid, on-chip SRAM at about 8 TB/s and 4.9 MB, GDDR6 at 448 GB/s and 8 GB, CPU DRAM over PCIe 4.0 at about 32 GB/s. Right: FlashAttention-2's loop order, with one Q block per thread block as the outer loop, K and V tiles streamed through a fused on-chip step (QKᵀ on tensor cores, online softmax in registers, P·V on tensor cores) as the inner loop, and the output block written once after the inner loop. Right: measured time for causal fp16 attention with 4 heads, d = 64 and N = 4096: naive PyTorch 4.32 ms and 278 MB, this kernel 0.71 ms and 8 MB, PyTorch SDPA (FlashAttention-2) 0.40 ms and 8 MB." src="assets/diagrams/overview_light.svg">
   </picture>
 </p>
 
@@ -42,14 +42,14 @@ of dimension 64, a 4096-token sequence, on a 3060 Ti.
 
 | | Time | GPU memory | Error vs fp64 |
 |---|---:|---:|---:|
-| Naive PyTorch attention | 4.35 ms | 278 MB | 1.3e-3 |
-| **This kernel** | **0.72 ms** | **8 MB** | **8.5e-4** |
+| Naive PyTorch attention | 4.32 ms | 278 MB | 1.3e-3 |
+| **This kernel** | **0.71 ms** | **8 MB** | **8.5e-4** |
 | PyTorch's FlashAttention-2 (SDPA) | 0.40 ms | 8 MB | 8.5e-4 |
 
 - It's **6× faster** than naive attention, and it only needs memory for Q, K, V and the output. Naive attention
   stores every score, so at 32k tokens it runs out of the card's 8 GB.
 - It's **as accurate as PyTorch's FlashAttention-2**. Both land within rounding of the same fp64 reference.
-- PyTorch's version is still about **2× faster** (that's being worked on). [What's next](#9-whats-next) covers where the
+- PyTorch's version is still about **1.8× faster** (that's being worked on). [What's next](#9-whats-next) covers where the
   gap comes from.
 
 Per-stage numbers are in [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) and the charts are in
@@ -182,27 +182,29 @@ step is kept as the exact code that was benchmarked, in [`stages/`](stages).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/ladder_dark.svg">
-  <img alt="The stages in order with their best times: 1 tiled 3.42 ms non-causal, 2 causal mask 8.82 ms (slower), 3 tile skipping 7.39 ms, 4 multi-head 18.20 ms on 4 heads, 5 S in registers 4.55 ms (4.00×), 6 warp partitioning 5.26 ms (slower), 7 fp16 storage 3.80 ms, 8 double buffering 2.74 ms, 9 WMMA QKᵀ 2.66 ms, 10 mma.sync (both matmuls on tensor cores), 11 skip-aware prefetch, 12 diagonal-only masking, then 13 ldmatrix and 14 swizzled shared memory as work in progress." src="assets/diagrams/ladder_light.svg">
+  <img alt="The stages in order with their best times: 1 tiled 3.43 ms non-causal, 2 causal mask 8.83 ms (2.6× slower), 3 tile skipping 7.40 ms (1.19×), 4 multi-head 18.19 ms on 4 heads, then on 4 heads: 5 S in registers 4.60 ms (3.95×), 6 warp partitioning 5.11 ms (0.90×, slower), 7 fp16 storage 3.83 ms (1.33×), 8 double buffering 2.86 ms (1.34×), 9 WMMA QKᵀ 2.73 ms (1.05×), 10 mma.sync 1.07 ms (2.56×), 11 skip-aware prefetch 1.01 ms (1.06×), 12 diagonal-only masking 0.995 ms (1.01×), then 13 ldmatrix and 14 swizzled shared memory as work in progress." src="assets/diagrams/ladder_light.svg">
 </picture>
 
-All on one head, causal, 4096 tokens, with the best tile for each stage. Each row links to its write-up.
+Causal, 4096 tokens, d = 64, with the best tile for each stage. "vs previous" is on one head up to stage 4, then on
+four heads, the same as the diagram. Each row links to its write-up.
 
-| # | Stage | What it does | Time | vs previous |
-|---|---|---|---:|---:|
-| 1 | [Tiled](docs/OPTIMIZATIONS.md#1--tiled) | The first correct kernel, one thread per query row | 3.42 ms¹ | — |
-| 2 | [Causal mask](docs/OPTIMIZATIONS.md#2--causal-mask) | Hide future keys | 8.82 ms | —¹ |
-| 3 | [Tile skipping](docs/OPTIMIZATIONS.md#3--tile-skipping) | Skip tiles that are entirely in the future | 7.39 ms | 1.19× |
-| 4 | [Multi-head](docs/OPTIMIZATIONS.md#4--multi-head) | Every head and batch in one launch | 7.64 ms | 0.97× |
-| 5 | [S in registers](docs/OPTIMIZATIONS.md#5--s-in-registers) | Keep the scores in registers | 3.05 ms | 2.50× |
-| 6 | [Warp partitioning](docs/OPTIMIZATIONS.md#6--warp-partitioning) | Two threads per row | 2.70 ms | 1.13× |
-| 7 | [fp16 storage](docs/OPTIMIZATIONS.md#7--fp16-storage) | Store Q, K, V in half precision | 2.16 ms | 1.25× |
-| 8 | [Double buffering](docs/OPTIMIZATIONS.md#8--double-buffering) | Load the next tile while computing this one | 1.02 ms | 2.12× |
-| 9 | [WMMA](docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ) | First matmul on tensor cores | 0.82 ms | 1.24× |
-| 10 | [mma.sync](docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores, softmax in registers | ² | |
-| 11 | [Skip-aware prefetch](docs/OPTIMIZATIONS.md#11--skip-aware-prefetch) | Never load a tile that will be skipped | ² | |
-| 12 | [Diagonal-only masking](docs/OPTIMIZATIONS.md#12--diagonal-only-masking) | Mask only the tiles that need it | ² | |
+| # | Stage | What it does | 1 head | 4 heads | vs previous |
+|---|---|---|---:|---:|---:|
+| 1 | [Tiled](docs/OPTIMIZATIONS.md#1--tiled) | The first correct kernel, one thread per query row | 3.43 ms¹ | — | — |
+| 2 | [Causal mask](docs/OPTIMIZATIONS.md#2--causal-mask) | Hide future keys | 8.83 ms | — | —¹ |
+| 3 | [Tile skipping](docs/OPTIMIZATIONS.md#3--tile-skipping) | Skip tiles that are entirely in the future | 7.40 ms | — | 1.19× |
+| 4 | [Multi-head](docs/OPTIMIZATIONS.md#4--multi-head) | Every head and batch in one launch | 7.65 ms | 18.19 ms | 0.97× |
+| 5 | [S in registers](docs/OPTIMIZATIONS.md#5--s-in-registers) | Keep the scores in registers | 3.07 ms | 4.60 ms | 3.95× |
+| 6 | [Warp partitioning](docs/OPTIMIZATIONS.md#6--warp-partitioning) | Two threads per row | 2.72 ms | 5.11 ms | 0.90× |
+| 7 | [fp16 storage](docs/OPTIMIZATIONS.md#7--fp16-storage) | Store Q, K, V in half precision | 2.16 ms | 3.83 ms | 1.33× |
+| 8 | [Double buffering](docs/OPTIMIZATIONS.md#8--double-buffering) | Load the next tile while computing this one | 1.03 ms | 2.86 ms | 1.34× |
+| 9 | [WMMA](docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ) | First matmul on tensor cores | 0.831 ms | 2.73 ms | 1.05× |
+| 10 | [mma.sync](docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores, softmax in registers | 0.351 ms | 1.07 ms | 2.56× |
+| 11 | [Skip-aware prefetch](docs/OPTIMIZATIONS.md#11--skip-aware-prefetch) | Never load a tile that will be skipped | 0.342 ms | 1.01 ms | 1.06× |
+| 12 | [Diagonal-only masking](docs/OPTIMIZATIONS.md#12--diagonal-only-masking) | Mask only the tiles that need it | 0.340 ms | 0.995 ms | 1.01× |
 
-¹ stage 1 has no mask, so its time is non-causal and not comparable with stage 2. ² profiling now. Times are Nsight Compute durations at locked base clocks.
+¹ stage 1 has no mask, so its time is non-causal and not comparable with stage 2. Times are Nsight Compute durations
+at locked base clocks; two full runs agreed to within 5%, so steps under that (stages 9, 11 and 12) are close to noise.
 
 ## 5. What the profiler showed
 
@@ -217,10 +219,14 @@ Most of what mattered wasn't what you'd expect going in. Each of these is writte
   back in registers, and that ended up being most of the 4×.
 - **Doubling occupancy made it slower.** With two threads per row, their reads sat exactly one lap of the memory
   banks apart, so they conflicted.
-- **Tensor cores bought 3% the first time.** Only half the work was on them, and the scores still had to round trip
+- **Tensor cores bought 5% the first time.** Only half the work was on them, and the scores still had to round trip
   through shared memory.
 - **The profiler caught a race.** The first tensor-core kernel was wrong whenever a block had more than one warp. A
   missing barrier let one warp overwrite data another warp was still reading.
+- **Both matmuls on tensor cores moved the bottleneck, not just the time.** 5× fewer instructions bought 2.6×,
+  because the schedulers ended up waiting on shared memory, where the fragment loads hit 8-way bank conflicts.
+- **8% fewer instructions bought nothing.** Masking only the diagonal tile is what FA2 does, but the schedulers
+  had room to spare. Shared memory was the limit, and that's what stages 13 and 14 go after.
 
 ## 6. How it's verified
 
@@ -308,15 +314,37 @@ The CI job compiles every stage and every kernel variant; hosted runners have no
 
 ## 9. What's next
 
-PyTorch's FlashAttention-2 is still about twice as fast, and the difference is in how data comes out of shared
-memory. Here's what's next:
+### Why PyTorch's FlashAttention-2 is still faster
 
-- **Stage 13: `ldmatrix`** (in progress). One instruction loads what currently takes four to eight, and its
-  transposing form replaces the slow way V gets gathered right now.
-- **Stage 14: swizzled shared memory** (in progress). Rearranging where each row is stored gets rid of the bank
-  conflicts the K loads hit today.
-- **Bigger tiles.** Shared memory is capped at 48 KB per block right now. Asking for more lets each loaded tile
-  serve more query rows.
+At 4096 tokens SDPA runs at 21.7 TFLOPS and this kernel at 12.0, so it's about 1.8× faster (2× at 32k). Both use
+the same algorithm and read Q, K and V from GPU memory once, so the gap is on-chip, and the profile of stage 12 points
+at one place:
+
+- **Shared memory can't feed the tensor cores fast enough.** The biggest stall (5.0 of 9.7 cycles per instruction)
+  is warps waiting for the shared-memory pipe. Tensor cores are busy only 20% of the time.
+- **The fragment loads conflict.** Each mma needs its operands copied from shared memory into registers, and here
+  that's done with plain 32-bit loads. Eight lanes read the same column of eight rows that are 128 bytes apart, so
+  they all land in one bank (8-way for K, 4-way for the V gather). A shared load takes 4.7 passes on average when it
+  could take 1.
+- **Tiles are capped at 48 KB of shared memory.** That's the static limit; the card allows about 99 KB per block
+  with an opt-in. Bigger tiles mean each loaded K/V tile serves more query rows.
+
+FlashAttention-2 does all three differently: `ldmatrix` loads, a swizzled shared-memory layout and bigger tiles. It
+also explains why the gap grows with head dim (0.46× at d = 128), since the fragment loads grow with d. At head dim 32
+and 1024 tokens, the smallest case measured, this kernel is actually 1.1–1.5× *faster*.
+
+### What's left to add
+
+| | Change | What it fixes | Status |
+|---|---|---|---|
+| 13 | **`ldmatrix`** | One instruction loads up to four 8×8 fragments for the whole warp, and `ldmatrix.trans` hands V over already transposed, so the 16-bit V gather goes away | in progress |
+| 14 | **Swizzled shared memory** | XOR-ing each row's column index spreads the eight rows across eight banks, so the fragment loads stop conflicting | in progress |
+| 15 | **Bigger tiles** | Opt in to dynamic shared memory past 48 KB, so each K/V tile serves more query rows (fewer reloads, less L2 traffic) | planned |
+| 16 | **Async Q load** | Load the Q tile with `cp.async` too, so it overlaps with the first K/V tile | planned |
+
+13 and 14 go together: `ldmatrix` without swizzling still conflicts, and swizzling without `ldmatrix` doesn't cut the
+instruction count. The diagnosis above comes from this kernel's counters; profiling SDPA's own kernel with the same
+69 metrics would confirm it from the other side.
 
 ## 10. References
 
@@ -336,8 +364,3 @@ memory. Here's what's next:
 - Alex Armbruster, [*How To Write A Fast Matrix Multiplication From Scratch With Tensor Cores*](https://alexarmbr.github.io/2024/08/10/How-To-Write-A-Fast-Matrix-Multiplication-From-Scratch-With-Tensor-Cores.html)
 - Lei Mao, [*CUDA Shared Memory Swizzling*](https://leimao.github.io/blog/CUDA-Shared-Memory-Swizzling/)
 - gau-nernst, [*Writing Speed-of-Light Flash Attention for 5090 in CUDA C++*](https://gau-nernst.github.io/fa-5090/)
-
----
-
-This is an active learning project. All timings are from an RTX 3060 Ti and won't necessarily generalize to other
-GPUs.

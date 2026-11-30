@@ -23,18 +23,22 @@ OUT = ROOT / "charts"
 DPI = 200
 PX = DPI / 100            # 1 "CSS px" in output pixels
 
-# Palette matches the README diagrams: slate neutrals, green = faster, red = slower, teal ramp.
-# Stall categories reuse the diagram roles where they map (teal = shared memory, blue = global memory, orange = pipe);
-# categorical order validated with the dataviz validator in both modes (CVD and normal-vision separation pass).
+# One theme for every chart, matching the README diagrams: slate neutrals, gold = on-chip / this kernel,
+# blue = the second accent. Stalls: a cool family for the memory stalls (sky = global, indigo = shared) with gold kept
+# for the shared-memory pipe, the bottleneck the later stages end on; everything that isn't a memory stall is slate.
+# Chromatic slots validated with the dataviz validator in both modes, in stacking order; the slate slots are
+# deliberately neutral ("ready / issuing" and "other").
 THEMES = {
     "light": dict(surface="#f8fafc", ink="#0f172a", ink2="#475569", muted="#64748b", grid="#e2e8f0",
-                  axis="#cbd5e1", other="#94a3b8", faster="#16a34a", slower="#dc2626",
-                  series=["#00b894", "#257de0", "#f47230", "#6a4ce2", "#f2a600", "#ee7fac", "#008a17"],
-                  ramp=["#99f6e4", "#5eead4", "#14b8a6", "#0f766e", "#134e4a"]),
+                  axis="#cbd5e1", other="#94a3b8", faster="#2563eb", slower="#dc2626",
+                  stall=["#38bdf8", "#4338ca", "#e0a800", "#cbd5e1", "#94a3b8"],
+                  impl={"ours": "#c99400", "sdpa_flash": "#2563eb", "naive_pytorch": "#334155"},
+                  ramp=["#dbeafe", "#93c5fd", "#60a5fa", "#2563eb", "#1e3a8a"]),
     "dark": dict(surface="#0d1117", ink="#f8fafc", ink2="#cbd5e1", muted="#94a3b8", grid="#1e293b",
-                 axis="#334155", other="#475569", faster="#22c55e", slower="#f87171",
-                 series=["#00a888", "#338ced", "#e76624", "#9887ef", "#d28e05", "#e24d8b", "#0aac23"],
-                 ramp=["#134e4a", "#115e59", "#0d9488", "#2dd4bf", "#99f6e4"]),
+                 axis="#334155", other="#475569", faster="#4b8ef7", slower="#f87171",
+                 stall=["#0ea5e9", "#6366f1", "#c69210", "#64748b", "#3b4a5e"],
+                 impl={"ours": "#e3ad2b", "sdpa_flash": "#4b8ef7", "naive_pytorch": "#94a3b8"},
+                 ramp=["#1e3a8a", "#1d4ed8", "#3b82f6", "#60a5fa", "#bfdbfe"]),
 }
 
 STAGES = [   # (summary.csv stage, label)
@@ -75,6 +79,10 @@ def best(rows, stage, wl):
 
 
 # ---------------------------------------------------------------- drawing helpers
+def ms_fmt(v):
+    return f"{v:.2f}" if v >= 1 else f"{v:.3f}"
+
+
 def figure(t, w, h):
     fig = plt.figure(figsize=(w, h), dpi=DPI, facecolor=t["surface"])
     return fig
@@ -157,13 +165,13 @@ def progression(rows, theme):
     a_end, b_end = best(rows, FINAL, "A"), best(rows, FINAL, "B")
     a0, b0 = best(rows, "02_causal_mask", "A"), best(rows, "04_multihead", "B")
     header(fig, t, "Best time per optimisation stage",
-           f"Causal attention: {float(a0['ncu_ms']):.2f} → {float(a_end['ncu_ms']):.2f} ms on 1 head "
-           f"({float(a0['ncu_ms']) / float(a_end['ncu_ms']):.1f}×), {float(b0['ncu_ms']):.2f} → "
-           f"{float(b_end['ncu_ms']):.2f} ms on 4 heads ({float(b0['ncu_ms']) / float(b_end['ncu_ms']):.1f}×). "
+           f"Causal attention: {ms_fmt(float(a0['ncu_ms']))} → {ms_fmt(float(a_end['ncu_ms']))} ms on 1 head "
+           f"({float(a0['ncu_ms']) / float(a_end['ncu_ms']):.1f}×), {ms_fmt(float(b0['ncu_ms']))} → "
+           f"{ms_fmt(float(b_end['ncu_ms']))} ms on 4 heads ({float(b0['ncu_ms']) / float(b_end['ncu_ms']):.1f}×). "
            "Best tile per stage; not every stage helped.")
     legend_row(fig, t, [(t["faster"], "Faster than the previous stage"),
                         (t["slower"], "Slower than the previous stage"),
-                        (t["other"], "Non-causal reference")], 0.04, 0.80)
+                        (t["other"], "Reference (non-causal, or the first 4-head stage)")], 0.04, 0.80)
 
     n = len(STAGES)
     panels = [("1 head", "A", 0.225, 0.34, 1.25, 2), ("4 heads", "B", 0.635, 0.32, 1.25, 5)]
@@ -192,14 +200,14 @@ def progression(rows, theme):
                     ax.text(0, i, "single-head stages only", fontsize=9, color=t["muted"], va="center")
                 continue
             stage = STAGES[i][0]
-            if stage == "01_tiled":
+            if stage == "01_tiled" or prev is None:      # nothing comparable before it
                 color = t["other"]
             else:
-                color = t["slower"] if (prev is not None and v > prev) else t["faster"]
+                color = t["slower"] if v > prev else t["faster"]
             hbar(ax, i, 0, v, h, color)
             x = v + 6 * PX / pxx
-            ms = ax.text(x, i, f"{v:.2f} ms", fontsize=9.5, color=t["ink"], va="center")
-            if prev is not None and stage != "01_tiled":
+            ms = ax.text(x, i, f"{ms_fmt(v)} ms", fontsize=9.5, color=t["ink"], va="center")
+            if prev is not None and stage != "01_tiled" and STAGES[i - 1][0] != "01_tiled":   # 2 vs 1 is causal vs not
                 x += text_width(fig, ms) * fig.bbox.width / pxx + 6 * PX / pxx
                 ax.text(x, i, f"{prev / v:.2f}×", fontsize=9.5, color=t["ink2"], va="center")
             prev = v
@@ -213,17 +221,13 @@ def progression(rows, theme):
 
 
 # ---------------------------------------------------------------- 2. stall breakdown
-STALLS = [   # (column, legend label) in categorical slot order; everything else folds into "Other"
-    ("stall_short_scoreboard", "Waiting on shared memory"),
-    ("stall_long_scoreboard", "Waiting on global / local memory"),
-    ("stall_mio_throttle", "Shared-memory pipe full (MIO)"),
-    ("stall_barrier", "Barrier (__syncthreads)"),
-    ("stall_wait", "Fixed-latency dependency"),
-    ("stall_not_selected", "Ready, another warp issued"),
-    ("stall_selected", "Issuing"),
-]
-SHORT_NAMES = ["shared memory", "global / local memory", "MIO throttle", "barrier", "fixed latency",
-               "not selected", "issuing"]
+STALLS = [   # (legend label, summary.csv columns), in stacking order; colours are THEMES[...]["stall"] in the same order
+    ("Waiting on global / local memory", ["stall_long_scoreboard"]),
+    ("Waiting on shared memory", ["stall_short_scoreboard"]),
+    ("Shared-memory pipe full (MIO)", ["stall_mio_throttle"]),
+    ("Ready or issuing", ["stall_not_selected", "stall_selected"]),
+]                                                   # everything else (barrier, fixed latency, ...) folds into "Other"
+SHORT_NAMES = ["global memory", "shared memory", "MIO throttle", "ready / issuing"]
 
 
 def stalls(rows, theme):
@@ -232,9 +236,9 @@ def stalls(rows, theme):
     header(fig, t, "Where each warp's cycles go",
            "Average cycles a warp spends per instruction, split by stall reason (the reasons sum to the total). "
            "4 heads, causal, best tile per stage.")
-    items = [(t["series"][i], lab) for i, (_, lab) in enumerate(STALLS)] + [(t["other"], "Other")]
-    legend_row(fig, t, items[:4], 0.04, 0.805)
-    legend_row(fig, t, items[4:], 0.04, 0.762)
+    items = [(t["stall"][i], lab) for i, (lab, _) in enumerate(STALLS)] + [(t["stall"][-1], "Other (barrier, fixed latency, ...)")]
+    legend_row(fig, t, items[:3], 0.04, 0.805)
+    legend_row(fig, t, items[3:], 0.04, 0.762)
 
     stages = STAGES[3:]
     ax = fig.add_axes([0.255, 0.12, 0.68, 0.565])
@@ -249,9 +253,9 @@ def stalls(rows, theme):
     fig.canvas.draw()
     h = min(0.62, 24 * PX / px_per_unit(ax)[1])
     for i, r in enumerate(data):
-        segs = [float(r[c]) for c, _ in STALLS]
+        segs = [sum(float(r[c]) for c in cols) for _, cols in STALLS]
         segs.append(max(0.0, sum(float(r[k]) for k in r if k.startswith("stall_")) - sum(segs)))
-        colors = t["series"][:len(STALLS)] + [t["other"]]
+        colors = t["stall"]
         x = 0
         last = max(j for j, w in enumerate(segs) if w > 0)
         pxx = px_per_unit(ax)[0]
@@ -286,7 +290,7 @@ BINS = [(0.95, "≥ 95% of best"), (0.80, "80–95%"), (0.60, "60–80%"), (0.40
 def tiles(rows, theme):
     t = THEMES[theme]
     fig = figure(t, 13, 8.4)
-    header(fig, t, "The best tile shrinks as the kernel improves",
+    header(fig, t, "The best tile shrinks, then grows back on tensor cores",
            "Speed of every B_r × B_c tile relative to that stage's best (outlined). 4 heads, causal; cells show ncu ms.",
            y=0.962)
     ramp = t["ramp"]   # low -> high speed
@@ -310,7 +314,7 @@ def tiles(rows, theme):
         ax.set_xticks(range(3), [f"{b}" for b in bcs])
         ax.set_yticks(range(4), [f"{b}" for b in brs])
         ax.tick_params(length=0, colors=t["muted"], labelsize=9, pad=4)
-        ax.set_title(label, loc="left", fontsize=11, fontweight="semibold", color=t["ink"], pad=8)
+        ax.set_title(label.split(",")[0], loc="left", fontsize=11, fontweight="semibold", color=t["ink"], pad=8)
         if k % cols == 0:
             ax.set_ylabel("B_r", color=t["muted"], fontsize=9, rotation=0, labelpad=14, va="center")
         if k // cols == 1:
@@ -318,6 +322,7 @@ def tiles(rows, theme):
         cell = {(int(r["br"]), int(r["bc"])): float(r["ncu_ms"]) for r in rows
                 if r["stage"] == stage and r["workload"] == "B"}
         b = min(cell.values())
+        fmt = "{:.3f}" if b < 1.2 else "{:.2f}"      # 3 decimals once the stage is near 1 ms, so ties don't round together
         fig.canvas.draw()
         pxx, pxy = px_per_unit(ax)
         g = 1.5 * PX           # half the 3px visual gap between cells
@@ -338,12 +343,12 @@ def tiles(rows, theme):
                 ax.add_patch(FancyBboxPatch((x0, y0), cw, ch, facecolor=fill, linewidth=0, **style))
                 if is_best:   # ink ring with a surface-colored inner ring, visible on any fill
                     for inset, color, lw in ((1.0, t["ink"], 2.0), (2.8, t["surface"], 1.5)):
-                        dx, dy = inset * PX / pxx, inset * PX / pxy
-                        ax.add_patch(FancyBboxPatch((x0 + dx, y0 + dy), cw - 2 * dx, ch - 2 * dy, facecolor="none",
+                        ix, iy = inset * PX / pxx, inset * PX / pxy     # (not dx: that's the panel spacing)
+                        ax.add_patch(FancyBboxPatch((x0 + ix, y0 + iy), cw - 2 * ix, ch - 2 * iy, facecolor="none",
                                                     edgecolor=color, linewidth=lw * 72 / 100, **style))
                 rgb = matplotlib.colors.to_rgb(fill)
                 lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
-                ax.text(xi, yi, f"{ms:.2f}", ha="center", va="center", fontsize=9.5,
+                ax.text(xi, yi, fmt.format(ms), ha="center", va="center", fontsize=9.5,
                         fontweight="semibold" if is_best else "normal",
                         color="#0b0b0b" if lum > 0.45 else "#ffffff")
     footer(fig, t)
@@ -366,7 +371,7 @@ def nscaling(theme):
     header(fig, t, "Time and memory as the sequence grows",
            "Causal, 4 heads, d = 64, fp16 inputs; best tile per N for this kernel. Naive attention stores the N × N "
            "score matrix, so its memory grows with N² until it runs out of the 8 GB.")
-    colors = {k: t["series"][i] for i, (k, _) in enumerate(IMPLS)}
+    colors = t["impl"]
     legend_row(fig, t, [(colors[k], lab) for k, lab in IMPLS], 0.04, 0.80)
     Ns = sorted({int(r["N"]) for r in sweep})
     for p, (col, ylabel, title) in enumerate((("ms", "ms (log)", "Time"), ("peak_mb", "MB (log)", "Peak memory"))):
@@ -387,19 +392,26 @@ def nscaling(theme):
         ax.set_title(title, loc="left", fontsize=11.5, fontweight="semibold", color=t["ink"], pad=10)
         ax.set_ylabel(ylabel, color=t["muted"], fontsize=9)
         ax.set_xlabel("sequence length N", color=t["muted"], fontsize=9)
-        for k, _ in IMPLS:
+        ends = []   # (x, y, label) of each line's last point; labels within 25% of each other merge into one
+        for z, (k, name) in enumerate(reversed(IMPLS)):   # this kernel drawn last, on top of SDPA where they overlap
             pts = [(int(r["N"]), float(r[col])) for r in sweep if r["impl"] == k and r["status"] in ("ok", "PASS")
                    and r[col]]
             if not pts:
                 continue
             xs, ys = zip(*sorted(pts))
             ax.plot(xs, ys, color=colors[k], linewidth=2, marker="o", markersize=5,
-                    markeredgecolor=t["surface"], markeredgewidth=1.5, zorder=3)
-            ax.text(xs[-1] * 1.08, ys[-1], f"{ys[-1]:.3g}", fontsize=9, color=t["ink2"], va="center")
+                    markeredgecolor=t["surface"], markeredgewidth=1.5, zorder=3 + z)
+            near = next((e for e in ends if e[0] == xs[-1] and max(e[1], ys[-1]) / min(e[1], ys[-1]) < 1.25), None)
+            if near:
+                near[2] += " · both"
+            else:
+                ends.append([xs[-1], ys[-1], f"{ys[-1]:,.0f}" if ys[-1] >= 100 else f"{ys[-1]:.3g}"])
             oom = sorted(int(r["N"]) for r in sweep if r["impl"] == k and r["status"] == "OOM")
             if oom:
-                ax.annotate(f"out of memory at N = {oom[0] // 1024}k", (xs[-1], ys[-1]), xytext=(-8, 14),
-                            textcoords="offset points", ha="right", fontsize=9, color=t["ink2"])
+                ax.annotate(f"out of memory at {oom[0] // 1024}k", (xs[-1], ys[-1]), xytext=(-10, 10),
+                            textcoords="offset points", ha="right", va="center", fontsize=9, color=t["muted"])
+        for x, y, lab in ends:
+            ax.text(x * 1.08, y, lab, fontsize=9, color=t["ink2"], va="center")
     footer(fig, t, "RTX 3060 Ti · boost clocks, median of 20–50 launches · peak GPU memory "
                    "(inputs + everything allocated during the call); this kernel allocates only Q/K/V and O")
     save(fig, "nscaling", theme)
