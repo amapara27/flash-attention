@@ -36,7 +36,7 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
     // per thread row indexing - still used for the mask, softmax, P @ V and the write
     // warp partitioning: two threads per row
-    // TODO(10d): local_row, row_half, col_start, row_idx, q_idx are the 2 threads per row scheme - each lane
+    // TODO(10d): local_row, row_half, row_idx, q_idx are the 2 threads per row scheme - each lane
     //            owns rows g and g + 8 in the mma layout, so these go once the softmax moves onto the s regs
     // TODO(10e): v_start goes too once O is accumulated in C layout
     int lane = threadIdx.x % 32;
@@ -44,17 +44,20 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     int row_half = lane % 2; // which half the lane starts at
 
     // mma fragment layout - g picks rows g and g + 8, t picks the col pair 2t, 2t + 1
-    int g = lane >> 2;  // 0..7
-    int t = lane & 3; // 0..3
+    int g = lane / 4;  // 0..7
+    int t = lane % 4; // 0..3
 
-    // cols the lane starts at
-    int col_start = row_half * (B_c / 2); // which col the lane starts at for S
+    // col of O the lane starts at
     int v_start = row_half * (D_V / 2);
 
     int row_idx = warp_row_base + local_row; // row of the warp + the local row of the lane
     int q_idx = blockIdx.x * B_r + row_idx; // global row idx of Q
 
-    
+    // query rows each lane owns
+    int q_rows[2];
+    q_rows[0] = blockIdx.x * B_r + warp_row_base + g; // row g
+    q_rows[1] = blockIdx.x * B_r + warp_row_base + g + 8; // row g + 8
+
     // ensures that no extra threads are active if N / B_r isn't a whole number
     // allows for variety of dimensions
     bool active = q_idx < N;
@@ -86,7 +89,6 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
     // S comes from the tensor cores - each thread owns half of the cols of O
     const int tm = 1;
-    const int tn_s = B_c;
     const int tn_o = D_V / 2; // each thread computes the final dp of D_V / 2 elements in O_acc
 
     // matmul accumulator for O (S is now in smem)
@@ -303,6 +305,30 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             }
         }
 
+        // masking in registers
+        // B_c / 8 pieces of 8 keys - each mma output is 8 cols wide
+        #pragma unroll
+        for (int j = 0; j < B_c / 8; ++j) {
+            // 4 elements per lane: e / 2 determines the row, e % 2 determines which col of the pair
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                int row = q_rows[e / 2]; // row g or g + 8
+
+                // iter * B_c - starting key idx of tile
+                // 8 * j - starting key idx of 8 key piece of S
+                // 2 * t - col pair, e % 2 - specific col
+                int k_idx = iter * B_c + 8 * j + 2 * t + (e % 2); // key index of the element
+
+                // causal masking - k_idx > row indicates key is later than query
+                // ragged tiled - k_idx >= N indicates out of bounds
+                if (k_idx >= N || (causal && k_idx > row)) {
+                    S_acc[j][e] = -CUDART_INF_F;
+                } else {
+                    S_acc[j][e] *= scale;
+                }
+            }
+        }
+
         // write S_acc to S_smem for the scalar softmax / P @ V below
         #pragma unroll
         for (int j = 0; j < B_c / 8; ++j) {
@@ -315,20 +341,6 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
         __syncwarp();
 
-        // masking
-        // TODO(10d): mask on the s regs by index - row and key index both come from (g, t, j, e)
-        for (int col = col_start; col < col_start + (B_c / 2); ++col) {
-            int k_idx = iter * B_c + col;
-
-            if (k_idx >= N || (causal && k_idx > q_idx)) {
-                S_smem[row_idx * B_c + col] = -CUDART_INF_F;
-            } else {
-                S_smem[row_idx * B_c + col] *= scale;
-            }
-        }
-
-        __syncwarp(__activemask());
-        
         float m_j = -CUDART_INF_F;
 
         // find rowmax of tile

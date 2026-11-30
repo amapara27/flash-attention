@@ -27,3 +27,5 @@ benchmarks/charts/*.svg
 traces/
 learning/mma_layout
 .idea/
+
+.claude
