@@ -24,6 +24,19 @@ __device__ __forceinline__ void mma_16816(float (&d)[4], const uint32_t (&a)[4],
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// pack two fp32 vals into one half2 reg for an mma operand - lo goes in the low 16 bits (lower k index)
+// used for P: two adjacent C layout vals -> one A frag reg
+__device__ __forceinline__ uint32_t pack_f2h2(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+
+// pack two halves into one half2 reg - used for the V gather (the pair is two rows apart in smem)
+__device__ __forceinline__ uint32_t pack_h2(__half lo, __half hi) {
+    __half2 h = __halves2half2(lo, hi);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+
 // FA2 forward - one block per B_r query rows, streams all K/V tiles, grid y / z = head / batch
 // B_r - query rows a single block owns, B_c keys per tile
 template <int H, int B_r, int B_c, int D_K, int D_V, bool causal, typename T = __half>
@@ -63,7 +76,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
     // ensure dims are correct 
     assert (blockDim.x / 32 == B_r / 16);
-    // TODO(10e): P @ V takes 16 keys per mma (k16) and O tiles are 8 wide - static_assert B_c % 16 == 0 and D_V % 8 == 0
+    // P @ V takes 16 keys per mma (k16) and O tiles are 8 wide
+    static_assert(B_c % 16 == 0 && D_V % 8 == 0, "B_c must be a multiple of 16 and D_V a multiple of 8");
 
     // highest query row idx within block
     int highest_qidx = blockIdx.x * B_r + B_r - 1;
@@ -86,13 +100,9 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     V += vo_off;
     O += vo_off;
 
-    // S comes from the tensor cores - each thread owns half of the cols of O
-    const int tm = 1;
-    const int tn_o = D_V / 2; // each thread computes the final dp of D_V / 2 elements in O_acc
-
-    // matmul accumulator for O (S is now in smem)
-    // TODO(10e): O_acc becomes D_V / 8 accumulator tiles of 4 floats each (C layout) - rows g, g + 8
-    float O_acc[tm * tn_o] = {0.0f}; // each thread 
+    // O register accumulators - D_V / 8 tiles of 16 x 8 (C layout, rows g and g + 8)
+    // 16 x 8 = 128 elements per warp - 128 / 32 = 4 elements per lane
+    float O_acc[D_V / 8][4] = {0.0f};
 
     // running max and sum per row - each lane keeps max for the two rows it owns (g, g + 8)
     float m[2] = {-CUDART_INF_F, -CUDART_INF_F};
@@ -371,6 +381,46 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
             ell[r] = ell[r] * corr[r] + row_sum[r]; // online update of the running sum
+        }
+
+        // scale O by the correction factor for the rows this lane owns
+        #pragma unroll
+        for (int v = 0; v < D_V / 8; ++v) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                O_acc[v][e] *= corr[e / 2];
+            }
+        }
+
+        // O = P @ V - P comes from S_acc, V comes from Vs
+        // kc - which 16 key chunk of the tile (k dim of the P @ V mma)
+        #pragma unroll
+        for(int kc = 0; kc < B_c / 16; ++kc) {
+            // P frag (A operand) - pack the P regs to half2, already in this lane's regs (C layout == A layout)
+            // 16 keys per mma (k16), S tiles are 8 keys wide -> tiles 2kc (keys +0..7) and 2kc + 1 (keys +8..15)
+            uint32_t p[4];
+            p[0] = pack_f2h2(S_acc[2 * kc][0], S_acc[2 * kc][1]); // P[g][2t..2t+1]
+            p[1] = pack_f2h2(S_acc[2 * kc][2], S_acc[2 * kc][3]); // P[g+8][2t..2t+1]
+            p[2] = pack_f2h2(S_acc[2 * kc + 1][0], S_acc[2 * kc + 1][1]); // P[g][2t+8..2t+9]
+            p[3] = pack_f2h2(S_acc[2 * kc + 1][2], S_acc[2 * kc + 1][3]); // P[g+8][2t+8..2t+9]
+            
+            #pragma unroll
+            for (int v = 0; v < D_V / 8; ++v) {
+                // V frag (B operand) - k = key (row of V), n = col 8v + g
+                // the pair is two rows apart in smem, so gather with two 16 bit loads + pack
+                // double buffering: needs iter % 2 index
+                // TODO(stage 11): ldmatrix.trans replaces this gather (transposes V rows into the B layout in hardware)
+                // TODO(stage 12): swizzle Vs - the 4 t lanes read rows 2t apart (256 B) -> same bank
+
+                // 16 * kc gets start of 16 key chunk, 2 * t + (0, 1, 8, or 9) gets the key, D_V is row stride, 
+                // 8 * v gets the starting col of the O tile, g gets the col within it
+                uint32_t b0 = pack_h2(Vs[iter % 2][(16 * kc + 2 * t + 0) * D_V + 8 * v + g], 
+                    Vs[iter % 2][(16 * kc + 2 * t + 1) * D_V + 8 * v + g]);
+                uint32_t b1 = pack_h2(Vs[iter % 2][(16 * kc + 2 * t + 8) * D_V + 8 * v + g], 
+                    Vs[iter % 2][(16 * kc + 2 * t + 9) * D_V + 8 * v + g]);
+
+                mma_16816(O_acc[v], p, b0, b1);
+            }
         }
 
         // write P to S_smem for the scalar P @ V below
