@@ -34,11 +34,10 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     int warp_id = threadIdx.x / 32;
     int warp_row_base = warp_id * 16; // each warp does 16 rows of B_r (B_r / 16 warps per block)
 
-    // per thread row indexing - still used for the mask, softmax, P @ V and the write
+    // per thread row indexing - still used for the scalar P @ V and the write
     // warp partitioning: two threads per row
-    // TODO(10d): local_row, row_half, row_idx, q_idx are the 2 threads per row scheme - each lane
-    //            owns rows g and g + 8 in the mma layout, so these go once the softmax moves onto the s regs
-    // TODO(10e): v_start goes too once O is accumulated in C layout
+    // TODO(10e): local_row, row_half, row_idx, q_idx, v_start are the 2 threads per row scheme - they go once
+    //            P @ V and O move onto the mma layout (each lane owns rows g and g + 8)
     int lane = threadIdx.x % 32;
     int local_row = lane / 2; 
     int row_half = lane % 2; // which half the lane starts at
@@ -95,14 +94,11 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     // TODO(10e): O_acc becomes D_V / 8 accumulator tiles of 4 floats each (C layout) - rows g, g + 8
     float O_acc[tm * tn_o] = {0.0f}; // each thread 
 
-    // running max and sum per row - each pair of threads owns one row
-    // TODO(10d): two rows per lane now (g and g + 8) -> two m and two ell
-    float m = -CUDART_INF_F;
-    float ell = 0.0f;
+    // running max and sum per row - each lane keeps max for the two rows it owns (g, g + 8)
+    float m[2] = {-CUDART_INF_F, -CUDART_INF_F};
+    float ell[2] = {0.0f, 0.0f}; // partial sum - for the cols this lane owns
 
-    // scale val for attention
-    // putting into log2 space to enable exp2f - better perf on GPUs
-    // expf does the conversion per call, change once here to mitigate that 
+    // scale val for attention - enable exp2f
     float scale = rsqrtf((float)D_K) * 1.4426950408889634f; 
 
     // smem tiles
@@ -113,10 +109,16 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     __align__(16) __shared__ __half Ks[2][B_c * D_K];
     __align__(16) __shared__ __half Vs[2][B_c * D_V];
 
-    // TODO(10d): delete S_smem - S stays in the s regs (this is the round trip that cost 61% bank conflicts)
+    // holds P (not S) for the scalar P @ V - S itself never touches smem now
+    // TODO(10e): delete S_smem - P stays in the s regs (this is the round trip that cost 61% bank conflicts)
     __shared__ float S_smem[B_r * B_c];
 
-    // S accumulators - B_c / 8 tiles of 16 x 8
+    // temporary smem storage - will be removed after completion: hands corr and ell to the later stages
+    // per row
+    __shared__ float corr_smem[B_r];
+    __shared__ float ell_smem[B_r];
+
+    // S register accumulators - B_c / 8 tiles of 16 x 8
     // 16 x 8 = 128 elements per warp - 128 / 32 = 4 elements per lane
     float S_acc[B_c / 8][4] = {0.0f};
     
@@ -305,7 +307,10 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             }
         }
 
-        // masking in registers
+        // local row_max across the cols this lane owns
+        float m_tile[2] = {-CUDART_INF_F, -CUDART_INF_F};
+
+        // masking in registers + local row max
         // B_c / 8 pieces of 8 keys - each mma output is 8 cols wide
         #pragma unroll
         for (int j = 0; j < B_c / 8; ++j) {
@@ -326,10 +331,49 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
                 } else {
                     S_acc[j][e] *= scale;
                 }
+
+                // compare S value to running max between the cols in the rows owned by this lane
+                m_tile[e / 2] = fmaxf(m_tile[e / 2], S_acc[j][e]);
             }
         }
 
-        // write S_acc to S_smem for the scalar softmax / P @ V below
+        // max across the quad - the four lanes that own the same row (g or g + 8)
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            m_tile[r] = fmaxf(m_tile[r], __shfl_xor_sync(0xFFFFFFFF, m_tile[r], 1));
+            m_tile[r] = fmaxf(m_tile[r], __shfl_xor_sync(0xFFFFFFFF, m_tile[r], 2));
+        }
+
+        // online softmax update
+        float m_use[2], corr[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float m_new = fmaxf(m[r], m_tile[r]); // new max
+            m_use[r] = (m_new == -CUDART_INF_F) ? 0.0f : m_new; // finite base - -inf - 0 = -inf, so exp2 gives 0 (no NaN)
+            corr[r] = exp2f(m[r] - m_use[r]); // correction factor update
+            m[r] = m_new; // update the running max
+        }
+
+        // create P in place and update running sum
+        float row_sum[2] = {0.0f, 0.0f};
+
+        #pragma unroll
+        for (int j = 0; j < B_c / 8; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                // P = exp2(s - m_use) for row e / 2; masked (-inf) -> 0
+                S_acc[j][e] = exp2f(S_acc[j][e] - m_use[e / 2]); // update to the exponentials
+                row_sum[e / 2] += S_acc[j][e]; // update the running sum for the row
+            }
+        }
+
+        // update the running sum ell for the rows this lane owns
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            ell[r] = ell[r] * corr[r] + row_sum[r]; // online update of the running sum
+        }
+
+        // write P to S_smem for the scalar P @ V below
         #pragma unroll
         for (int j = 0; j < B_c / 8; ++j) {
             // C layout - [0], [1] on row g, [2], [3] on row g + 8, cols 8 * j + 2 * t and + 1
@@ -339,76 +383,65 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             S_smem[(warp_row_base + g + 8) * B_c + 8 * j + 2 * t + 1] = S_acc[j][3];
         }
 
+        // write corr to smem to be used in next stage - only one thread needs to write
+        if (t == 0) {
+            corr_smem[warp_row_base + g] = corr[0];
+            corr_smem[warp_row_base + g + 8] = corr[1];
+        }
+
         __syncwarp();
 
-        float m_j = -CUDART_INF_F;
+        // rescale O by this row's corr (computed in the C layout softmax above)
+        // O_acc is only D_V / 2 wide - each thread owns half of its row of O
+        for (int v = 0; v < D_V / 2; ++v) {
+            O_acc[v] *= corr_smem[row_idx];
+        }
 
-        // find rowmax of tile
-        // TODO(10d): local max over the lane's own s values, then 2 quad shuffles (xor 1, xor 2) - per row (g and g + 8)
-        // can now use B_c since padding is implemented - extra cols won't have an impact
-        // S is now in SMEM
+        // Second matmul: compute O - P comes from S_smem (already exponentiated)
+        // TODO(10e): P @ V on mma.sync
+        //   P - pack the P regs to half2 - two adjacent s tiles = one A frag (C layout == A layout)
+        //   V - B operand, k = key so the pair is two rows apart - gather with two 16 bit loads + pack for now
+        // TODO(stage 11): ldmatrix(.trans) for the K / V fragment loads
+        // TODO(stage 12): swizzle Ks / Vs - the K frag loads are 8-way bank conflicts with 128 B rows
+        // fully masked rows run this too - their P is 0, so O is unchanged
+        // warp partitioning: each thread uses every key col, writes half of its row of O
         #pragma unroll
-        for (int i = 0; i < B_c; ++i) {
-            m_j = fmaxf(m_j, S_smem[row_idx * B_c + i]);
-        }
+        for (int col = 0; col < B_c; ++col) {
+            float P = S_smem[row_idx * B_c + col];
 
-        // corrections
-        float m_new = fmaxf(m, m_j);
-        // masking
-        bool masked_out = (m_new == -CUDART_INF_F);
-
-        // only runs if some part of row isn't masked - doesn't need to run if row section is completely masked
-        // TODO(10e): mma.sync can't sit behind a lane dependent branch - guard the arithmetic (safe exponent base)
-        //            instead of skipping the block, per row
-        if (!masked_out) {
-            float corr = exp2f(m - m_new);
-            ell = corr * ell;
-            
-            // O_acc is only D_V / 2 wide now
             for (int v = 0; v < D_V / 2; ++v) {
-                // per element correction of O
-                O_acc[v] *= corr;
-            }
-        
-
-            // Second matmul: compute O - only calc P per element, no need for storage
-            // TODO(10e): P @ V on mma.sync
-            //   P - exp2 the s regs, pack pairs to half2 - two adjacent s tiles = one A frag (C layout == A layout)
-            //   V - B operand, k = key so the pair is two rows apart - gather with two 16 bit loads + pack for now
-            //   ell - each lane keeps a partial sum over its own cols, reduce across the quad once in the epilogue
-            // TODO(stage 11): ldmatrix(.trans) for the K / V fragment loads
-            // TODO(stage 12): swizzle Ks / Vs - the K frag loads are 8-way bank conflicts with 128 B rows
-            // can now use B_c since padding is implemented - extra cols won't have an impact
-            // warp partitioning: each thread uses every key col, writes half of its row of O
-            #pragma unroll
-            for (int col = 0; col < B_c; ++col) {
-                float P = exp2f(S_smem[row_idx * B_c + col] - m_new);
-
-                // rowsum of exponentials
-                ell += P;
-
-                for (int v = 0; v < D_V / 2; ++v) {
-                    // col * D_V gets row, row_half * D_V / 2 gets starting half, v gets correct col within that half
-                    // double buffering: needs iter % 2 index
-                    O_acc[v] += P * __half2float(Vs[iter % 2][col * D_V + v_start + v]);
-                }
+                // col * D_V gets row, row_half * D_V / 2 gets starting half, v gets correct col within that half
+                // double buffering: needs iter % 2 index
+                O_acc[v] += P * __half2float(Vs[iter % 2][col * D_V + v_start + v]);
             }
         }
-
-        // correct max
-        m = m_new;
 
         __syncthreads();
     }
 
     __syncthreads();
+
+    // update ell across the quad
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        ell[r] += __shfl_xor_sync(0xFFFFFFFF, ell[r], 1);
+        ell[r] += __shfl_xor_sync(0xFFFFFFFF, ell[r], 2);
+    }
+
+    // write ell to smem for the next stage - only one thread needs to write
+    if (t == 0) {
+        ell_smem[warp_row_base + g] = ell[0];
+        ell_smem[warp_row_base + g + 8] = ell[1];
+    }
+
+    __syncwarp();
      
-    // TODO(10e): epilogue - reduce ell across the quad (xor 1, 2), divide, write rows g and g + 8 from the O tiles
+    // TODO(10e): epilogue - divide by the ell regs, write rows g and g + 8 from the O tiles
     if (active) {
         // normalization and write - per thread
         for (int i = 0; i < D_V / 2; ++i) {
-            O_acc[i] = O_acc[i] / ell;
-            // q_idx * stride_n_vo gets row, row_half * D_V / 2 gets starting half, i gets correct col within that half
+            O_acc[i] = O_acc[i] / ell_smem[row_idx]; // divide by the ell for this row
+            // q_idx * stride_n_vo gets row, v_start gets starting half, i gets correct col within that half
             O[q_idx * stride_n_vo + v_start + i] = O_acc[i];
         }
     }
