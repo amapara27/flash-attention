@@ -412,5 +412,21 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
         ell[r] += __shfl_xor_sync(0xFFFFFFFF, ell[r], 2);
     }
 
-    // TODO(10e): epilogue - normalise and write this lane's O values (rows g and g + 8)
+    // epilogue - normalise and write this lane's O values (C layout - rows g and g + 8)
+    // D_V / 8 tiles of 16 x 8, each lane owns 4 elements (2 rows, 2 cols)
+    #pragma unroll
+    for (int v = 0; v < D_V / 8; ++v) {
+        // 4 elements per lane
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            int row = q_rows[e / 2]; // row g or g + 8
+            int col = 8 * v + 2 * t + (e % 2); // 8 * v - O tile, 2 * t - col pair within the tile, e % 2 - col within the pair (C layout)
+
+            // guard for excess rows
+            if (row < N) {
+                // write O - normalise by ell for the row
+                O[row * stride_n_vo + col] = O_acc[v][e] / ell[e / 2];
+            }
+        }
+    }
 }

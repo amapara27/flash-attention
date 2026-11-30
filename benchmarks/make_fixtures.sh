@@ -19,7 +19,7 @@ copy large_odd   large_odd            "1 517 1 64 48"
 copy batch_odd   batch_odd            "2 517 3 64 48"
 
 mkdir -p bin
-if [[ ! -f bin/make_refs ]]; then
+if [[ ! -f bin/make_refs || make_refs.cu -nt bin/make_refs ]]; then
     nvcc -O3 -arch=sm_86 -Xcompiler -fopenmp,-O2 make_refs.cu -lgomp -o bin/make_refs > bin/build_make_refs.log 2>&1 \
         || { echo "make_refs build failed - see bin/build_make_refs.log"; exit 1; }
 fi
