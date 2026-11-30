@@ -11,7 +11,7 @@
 
 #define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
 
-// stage 11 (final) - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
+// stage 11 - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
 // S / P never leave registers - the softmax runs on the accumulators, P is reused as the A operand of P @ V
 // skip-aware prefetch - causal blocks stop at their last unmasked tile, so masked tiles are never loaded
 
