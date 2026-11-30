@@ -1,7 +1,7 @@
 # Benchmarks
 
 Every optimisation stage of the kernel, re-extracted from the commit that finished it and benchmarked with one harness,
-one Nsight Compute metric set, and one methodology. Results, per-stage write-ups and full tile sweeps: [`RESULTS.md`](RESULTS.md).
+one Nsight Compute metric set, and one methodology. Per-stage write-ups, the summary and full tile sweeps: [`../docs/OPTIMIZATIONS.md`](../docs/OPTIMIZATIONS.md).
 
 ## Stages
 
@@ -12,12 +12,13 @@ index there lists commits, changes and what profiling showed. The library versio
 ## Methodology
 
 - **Correctness gate first.** Every stage × workload × tile is checked against fp64 CPU references (`make_refs.cu`) before it's
-  profiled. fp16 stages are compared against a reference computed from the *same fp16-rounded inputs* (tol 1e-4), so kernel
-  bugs aren't hidden by storage-rounding error. Configs that fail are recorded and not profiled.
+  profiled. fp16 stages are compared against a reference computed from the *same fp16-rounded inputs* (tol 1e-4; from
+  stage 10, twice the measured cost of rounding P to fp16), so kernel bugs aren't hidden by storage-rounding error. Configs that fail are recorded and not profiled.
 - **Profiling:** Nsight Compute with clocks locked to base, caches flushed, 1 warmup launch skipped, median of 5 profiled launches,
   the same 69 metrics (`metrics.txt`) for every config, plus per-line source counters.
-- **Wall time:** cudaEvent at boost clocks, median of 50 launches, no profiler.
-- **Workloads:** A0 = 1 head, N = 4096, d = 64, non-causal · A = same, causal · B = 4 heads, causal.
+- **Wall time:** cudaEvent at boost clocks, 3 separate processes × median of 50 launches, median of the three.
+- **Workloads:** A0 = 1 head, N = 4096, d = 64, non-causal · A = same, causal · B = 4 heads, causal. Every stage
+  runs every workload it supports: A0 and A from stage 2, B from stage 4.
 - **Tiles:** B_r ∈ {16, 32, 64, 128} × B_c ∈ {16, 32, 64}, minus configs over 48 KB of static shared memory.
 
 ## Reproducing
@@ -76,8 +77,12 @@ benchmarks/
 ├── summarize.py        # ncu CSVs -> results/summary.csv
 ├── sass_stats.py       # static SASS counts
 ├── make_charts.py      # summary.csv -> charts/ (light + dark)
-├── sdpa_baseline.py    # PyTorch SDPA (FA2 backend) on the same workloads
-├── RESULTS.md          # progression, findings, per-stage write-ups, tile sweeps
+├── sdpa_baseline.py    # PyTorch SDPA (FA2 backend) and naive PyTorch on the ladder workloads
+├── compare_sdpa.py     # fa2 extension vs SDPA: head dim x dtype x causal x N, same process
+├── n_sweep.py          # fa2 vs SDPA vs naive PyTorch, N = 512 ... 32k: time, memory, error
+├── analysis.py         # % of peak and per-stage precision tables
+├── env_capture.py      # GPU / driver / CUDA / commit / binary hashes / clock range -> results/env.json
+├── run_all.sh          # everything above in order (make all)
 └── results/            # correctness.csv, summary.csv, timing.csv
 ```
 

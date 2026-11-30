@@ -26,7 +26,7 @@ FIELDS = ["stage", "fixture", "causal", "dtype", "br", "bc", "threads", "smem_by
 
 
 BASE_TOL = 1e-4
-P16_STAGES = {10, 11}   # P @ V on tensor cores - P rounded to fp16
+P16_STAGES = {10, 11, 12, 13, 14}   # P @ V on tensor cores - P rounded to fp16
 
 
 @functools.lru_cache(maxsize=None)

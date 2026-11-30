@@ -49,6 +49,7 @@ STAGES = [   # (summary.csv stage, label)
     ("09_wmma_qk", "9 · Tensor cores (WMMA)"),
     ("10_mma", "10 · mma.sync, both matmuls"),
     ("11_skip_prefetch", "11 · Skip-aware prefetch"),
+    ("12_diagonal_mask", "12 · Diagonal-only masking"),
 ]
 FINAL = STAGES[-1][0]
 FOOT = "RTX 3060 Ti · N = 4096, d = 64 · Nsight Compute duration, clocks locked to base · stage 9 = WMMA with the race fixed"
@@ -294,8 +295,9 @@ def tiles(rows, theme):
 
     stages = STAGES[3:]
     brs, bcs = [16, 32, 64, 128], [16, 32, 64]
-    cols = 4 if len(stages) > 6 else 3
-    w, hgt, dx = (0.2, 0.265, 0.235) if cols == 4 else (0.27, 0.265, 0.31)
+    cols = 3 if len(stages) <= 6 else (len(stages) + 1) // 2      # always two rows
+    dx = 0.93 / cols
+    w, hgt = dx - 0.04, 0.265
     for k, (stage, label) in enumerate(stages):
         cx, cy = 0.075 + (k % cols) * dx, 0.485 - (k // cols) * 0.365
         ax = fig.add_axes([cx, cy, w, hgt])
