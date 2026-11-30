@@ -128,6 +128,7 @@ Skipping tiles that are entirely in the future halved the work and, at the best 
 **What changed.** A K/V tile is skipped when its first key comes after the block's last query. Every thread in the
 block agrees, so there's no divergence.
 
+
 ```cpp
 int lowest_kidx = B_c * iter;
 bool skip = causal && lowest_kidx > highest_qidx;
@@ -232,6 +233,7 @@ S[col] += __shfl_xor_sync(__activemask(), S[col], 1);   // add the partner's hal
 | Bank-conflict rate | 17.3% | **53.0%** |
 | Shared-memory queue full (cycles/instruction) | 0.37 | **4.08** |
 | Time | 4.55 ms | **5.26 ms** |
+
 
 **Why.** The two threads' halves of a row are 32 floats apart. 32 floats is 128 bytes, exactly one lap of the 32
 shared-memory banks, so both halves map to the same bank and what used to be a free broadcast became a 2-way
@@ -350,6 +352,7 @@ documented: lane L holds rows L/4 and L/4 + 8, columns 2·(L%4) and +1. Built in
    shuffles, and ℓ stays a per-lane partial sum until one reduction at the end.
 5. P·V on `mma.sync`: two adjacent S tiles have exactly the register layout of one P fragment, so P is packed to fp16
    in place and fed straight into the second matmul.
+
 
 ```cpp
 // P fragment for keys 16kc..16kc+15: already in this lane's registers (C layout == A layout)

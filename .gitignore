@@ -19,6 +19,7 @@ next_steps.md
 benchmarks/bin/
 benchmarks/fixtures/
 benchmarks/results/raw/
+benchmarks/results/full/
 benchmarks/charts/*.svg
 !benchmarks/results/*.csv
 .venv

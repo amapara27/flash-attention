@@ -3,10 +3,10 @@ PY        ?= .venv/bin/python
 BENCH     := benchmarks
 export TORCH_CUDA_ARCH_LIST ?= 8.6
 
-.PHONY: help ext test fixtures build gate sdpa compare sweep profile summarize analysis charts diagrams all clean
+.PHONY: help ext test fixtures build gate sdpa compare sweep profile profile-full summarize analysis charts diagrams all clean
 
 help:            ## list targets
-	@grep -E '^[a-z]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 14
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 14
 
 ext:             ## build + install the fa2 PyTorch extension (kernels/fa2.cuh)
 	PATH=$(dir $(abspath $(PY))):$$PATH uv pip install --python $(PY) --no-build-isolation -e python
@@ -35,6 +35,9 @@ sweep: ext       ## fa2 vs SDPA vs naive PyTorch, N = 512 ... 32k (time + memory
 
 profile: gate    ## Nsight Compute + wall time for every passing config (hours)
 	cd $(BENCH) && python3 run_ncu.py
+
+profile-full:    ## full Nsight Compute reports (every GUI panel) for the stages the docs screenshot
+	cd $(BENCH) && python3 ncu_full.py
 
 summarize:       ## results/raw -> results/summary.csv
 	cd $(BENCH) && python3 summarize.py
