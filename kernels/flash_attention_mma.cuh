@@ -11,8 +11,9 @@
 
 #define CEIL_DIV(A, B) (((A) + (B) - 1) / (B))
 
-// stage 10 - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
+// stage 11 - QK^T and P @ V on tensor cores via mma.sync (PTX) m16n8k16, fragments in the documented register layout
 // S / P never leave registers - the softmax runs on the accumulators, P is reused as the A operand of P @ V
+// skip-aware prefetch - causal blocks stop at their last unmasked tile, so masked tiles are never loaded
 // TODO(fa2) - later fixes
 
 // mma wrapper - d = a * b + d, accumulates in place ("+f" = read and write)
@@ -195,7 +196,12 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
     // tile amount
     int T_c = CEIL_DIV(N, B_c); 
 
-    for (int iter = 0; iter < T_c; ++iter) {
+    // skip-aware loop bound - tile iter is fully masked when its lowest key (B_c * iter) > the block's highest query
+    // keys only grow with iter, so the masked tiles are always the tail - stop before them instead of skipping them
+    // the prefetch below is bounded by n_tiles too, so masked tiles are never loaded (stage 8-10 loaded all T_c)
+    int n_tiles = causal ? min(T_c, highest_qidx / B_c + 1) : T_c;
+
+    for (int iter = 0; iter < n_tiles; ++iter) {
         // zero the s accumulators - new 16 x B_c calculation each tile
         #pragma unroll
         for (int j = 0; j < B_c / 8; ++j) {
@@ -207,10 +213,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
         // load K and V into sram - per thread
         // coalesced - each consecutive thread accesses adjacent elements per iter
-        // double buffering - must ensure next batch is within tile amount
-        // TODO(fa2): known issue - prefetches tile iter + 1 before checking if it gets skipped, so every block
-        //            loads every tile (2x the cp.async bytes) - stop the loop at the last non-skipped tile
-        if (iter + 1 < T_c) {
+        // double buffering - only prefetch a next tile this block will actually compute
+        if (iter + 1 < n_tiles) {
             for (int idx = threadIdx.x; idx < B_c * (D_K / 8); idx += blockDim.x) {
                 int col = idx % (D_K / 8) * 8;
                 int row = idx / (D_K / 8);
@@ -264,14 +268,6 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
 
         __syncthreads();
 
-        // tile skipping - entire tile is masked if the highest query index is less than the lowest key index
-        int lowest_kidx = B_c * iter;
-        bool skip = causal && lowest_kidx > highest_qidx; // only skip if kernel is actually using causal masking and condition is met
-
-        // this is safe because threads won't diverge as this is a block-level check
-        // need to check skip condition before prefetched loads (will optimize soon) - no point in loading if vals get skipped
-        if (skip) continue;
-
 
         // First matmul: S matrix calculation - Q @ K.T on mma.sync
         // j - which 8 key piece of S, kk - which 16 wide chunk of d
@@ -281,8 +277,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
             for (int kk = 0; kk < D_K / 16; ++kk) {
                 // matmul: 16 x 16 * 16 x 8 = 16 x 8
 
-                // TODO(stage 11): ldmatrix for the Q / K fragment loads
-                // TODO(stage 12): swizzle Ks - the K frag loads are 8-way bank conflicts with 128 B rows
+                // TODO(stage 12): ldmatrix for the Q / K fragment loads
+                // TODO(stage 13): swizzle Ks - the K frag loads are 8-way bank conflicts with 128 B rows
                 // K frags (B operand) - a row of K is a col of K^T, so the d pair is adjacent
                 // 8 * j + g (key), 16 * kk (starting col), 2 * t (adjacent col pair of K, one row apart in K^T), row stride D_K
                 // double buffering: iter % 2
@@ -386,8 +382,8 @@ __global__ void flash_attention_mma(T *Q, T *K, T *V, float *O, int N) {
                 // V frag (B operand) - k = key (row of V), n = col 8v + g
                 // the pair is two rows apart in smem, so gather with two 16 bit loads + pack
                 // double buffering: needs iter % 2 index
-                // TODO(stage 11): ldmatrix.trans replaces this gather (transposes V rows into the B layout in hardware)
-                // TODO(stage 12): swizzle Vs - the 4 t lanes read rows 2t apart (256 B) -> same bank
+                // TODO(stage 12): ldmatrix.trans replaces this gather (transposes V rows into the B layout in hardware)
+                // TODO(stage 13): swizzle Vs - the 4 t lanes read rows 2t apart (256 B) -> same bank
 
                 // 16 * kc gets start of 16 key chunk, 2 * t + (0, 1, 8, or 9) gets the key, D_V is row stride, 
                 // 8 * v gets the starting col of the O tile, g gets the col within it
