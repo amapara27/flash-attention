@@ -14,16 +14,16 @@ in and out of GPU memory. FlashAttention-2 is the algorithm that avoids that. Th
 on an RTX 3060 Ti, one profiled optimization at a time, with every kernel, the benchmarks and what each step showed.
 
 <p align="center">
-  <a href="#1-results">Results</a> ·
-  <a href="#2-attention-and-flashattention">Attention</a> ·
-  <a href="#3-how-this-kernel-works">How it works</a> ·
-  <a href="#4-the-optimization-ladder">Ladder</a> ·
-  <a href="#5-what-the-profiler-showed">Lessons</a> ·
-  <a href="#6-how-its-verified">Verification</a> ·
-  <a href="#7-use-it">Use it</a> ·
-  <a href="#8-quick-start">Setup</a> ·
-  <a href="#9-whats-next">Next</a> ·
-  <a href="#10-references">References</a>
+  <a href="#results">Results</a> ·
+  <a href="#attention-and-flashattention">Attention</a> ·
+  <a href="#how-this-kernel-works">How it works</a> ·
+  <a href="#the-optimization-ladder">Ladder</a> ·
+  <a href="#what-the-profiler-showed">Lessons</a> ·
+  <a href="#how-its-verified">Verification</a> ·
+  <a href="#use-it">Use it</a> ·
+  <a href="#quick-start">Setup</a> ·
+  <a href="#whats-next">Next</a> ·
+  <a href="#references">References</a>
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@ on an RTX 3060 Ti, one profiled optimization at a time, with every kernel, the b
 
 ---
 
-## 1. Results
+## Results
 
 Here's the final kernel against PyTorch, on the same inputs and in the same process: causal attention, fp16, 4 heads
 of dimension 64, a 4096-token sequence, on a 3060 Ti.
@@ -48,12 +48,13 @@ of dimension 64, a 4096-token sequence, on a 3060 Ti.
 
 - It's **6× faster** than naive attention, and it only needs memory for Q, K, V and the output. Naive attention
   stores every score, so at 32k tokens it runs out of the card's 8 GB.
-- It's **as accurate as PyTorch's FlashAttention-2**. Both land within rounding of the same fp64 reference.
-- PyTorch's version is still about **1.8× faster** (that's being worked on). [What's next](#9-whats-next) covers where the
-  gap comes from.
+- It supports **fp16 and bf16** across **d = 32, 64, 128**, and is **as accurate as PyTorch's FlashAttention-2**.
+  Both land within rounding of the same fp64 reference.
+- PyTorch's version is still about **1.8× faster** at d = 64/128 (that's being worked on; at d = 32, N = 1024 this
+  kernel is 1.1–1.5× faster, peaking at 21.4 TFLOPS at N = 4096). [What's next](#whats-next) covers where the gap comes
+  from.
 
-<details>
-<summary>At real model sizes</summary>
+### At real model sizes
 
 The table above is a small workload. At the attention shapes of GPT-2 small and Llama-2 7B the gap is the same,
 about 2×: this kernel runs at 14–17 TFLOPS and SDPA at 27–35. Ratio is SDPA's time over ours (below 1 means SDPA is
@@ -71,12 +72,10 @@ faster), and errors match SDPA's in every case. fp16, same process, best tile fo
 | Llama-2 7B | 1 × 32 | 128 | 4096 | yes | 9.04 | 4.15 | 0.46 |
 | Llama-2 7B | 1 × 32 | 128 | 4096 | no | 16.11 | 7.90 | 0.49 |
 
-</details>
-
 Per-stage numbers are in [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) and the charts are in
 [`benchmarks/charts/`](benchmarks/charts).
 
-## 2. Attention and FlashAttention
+## Attention and FlashAttention
 
 ### What attention computes
 
@@ -85,9 +84,7 @@ Every token in a sequence produces three vectors of length d: a **query** (what 
 token's value, where the weights come from how well its query matches each key. Stack the N tokens into matrices Q, K
 and V (each N × d) and you get:
 
-$$
-S = \frac{QK^\top}{\sqrt{d}}, \qquad P = \mathrm{softmax}_{\text{row}}(S), \qquad O = PV
-$$
+$$S = \frac{QK^\top}{\sqrt{d}}, \qquad P = \mathrm{softmax}_{\text{row}}(S), \qquad O = PV$$
 
 - **S** (N × N) holds every query–key match score. Dividing by $\sqrt{d}$ keeps the spread of the scores the same no
   matter the head size, so softmax doesn't saturate as d grows.
@@ -103,9 +100,9 @@ Single-token decode is a different, latency-bound problem.
 ### Why the textbook version is slow
 
 S and P are N × N. At N = 4096 that's 16.8 M scores per head. On 4 heads in fp16, naive PyTorch attention allocates
-278 MB for them, and at N = 16384 it needs 4.4 GB (§1). The size isn't even the worst part, the traffic is. S gets
-written to DRAM, read back for the softmax, written again as P, and read again for P·V, while each score only needs a
-handful of arithmetic operations. So the GPU spends its time moving the matrix, not computing it.
+278 MB for them, and at N = 16384 it needs 4.4 GB (see [Results](#results)). The size isn't even the worst part, the
+traffic is. S gets written to DRAM, read back for the softmax, written again as P, and read again for P·V, while each
+score only needs a handful of arithmetic operations. So the GPU spends its time moving the matrix, not computing it.
 
 The obvious fix is to never write S at all: compute a block of it on-chip, use it, and throw it away. The catch is
 the softmax, which needs the max and the sum of the **whole row** before it can produce a single weight.
@@ -116,14 +113,7 @@ It turns out softmax can be computed one block of columns at a time, as long as 
 work. For each query row, you keep three running values while the K/V blocks stream past: the largest score so far
 $m$, the sum of exponentials so far $\ell$, and an unnormalized output $O_{acc}$. When block $j$ arrives:
 
-$$
-\begin{aligned}
-m_{\text{new}} &= \max\big(m,\ \mathrm{rowmax}(S_j)\big) \\
-\ell &\leftarrow e^{\,m - m_{\text{new}}}\,\ell + \textstyle\sum_k e^{\,S_{jk} - m_{\text{new}}} \\
-O_{acc} &\leftarrow e^{\,m - m_{\text{new}}}\,O_{acc} + e^{\,S_j - m_{\text{new}}}\,V_j
-\end{aligned}
-\qquad\qquad O = O_{acc} / \ell \ \text{ at the end}
-$$
+$$\begin{aligned} m_{\text{new}} &= \max\big(m,\ \mathrm{rowmax}(S_j)\big) \\ \ell &\leftarrow e^{\,m - m_{\text{new}}}\,\ell + \textstyle\sum_k e^{\,S_{jk} - m_{\text{new}}} \\ O_{acc} &\leftarrow e^{\,m - m_{\text{new}}}\,O_{acc} + e^{\,S_j - m_{\text{new}}}\,V_j \end{aligned} \qquad\qquad O = O_{acc} / \ell \ \text{ at the end}$$
 
 The earlier terms were computed against an older, smaller max. Multiplying them by $e^{\,m - m_{\text{new}}}$
 re-bases all of them onto the new max in one go, since $e^{a - m}\,e^{m - m_{\text{new}}} = e^{a - m_{\text{new}}}$.
@@ -174,10 +164,10 @@ FlashAttention-2 keeps the same algorithm but reorganizes the work for the GPU:
 5. **Causal blocks stop at the diagonal**, and only the diagonal block needs per-element masking.
 
 The kernel here does all five (the diagonal-only mask was the last one added, in stage 12).
-[§3](#3-how-this-kernel-works) shows how they map onto the hardware, and [§4](#4-the-optimization-ladder) shows how the
-kernel got there one change at a time.
+[How this kernel works](#how-this-kernel-works) shows how they map onto the hardware, and
+[The optimization ladder](#the-optimization-ladder) shows how the kernel got there one change at a time.
 
-## 3. How this kernel works
+## How this kernel works
 
 The kernel follows FlashAttention-2 exactly. Each group of 32 threads (a *warp*) owns 16 query rows, and the K/V
 tiles stream past it through shared memory.
@@ -196,7 +186,7 @@ tiles stream past it through shared memory.
 - **The output is written once**, and divided by ℓ at the very end.
 
 
-## 4. The optimization ladder
+## The optimization ladder
 
 The kernel was built in twelve measured steps. Each one fixed whatever the previous profile pointed at, and every
 step is kept as the exact code that was benchmarked, in [`stages/`](stages).
@@ -211,23 +201,28 @@ four heads, the same as the diagram. Each row links to its write-up.
 
 | # | Stage | What it does | 1 head (ms) | 4 heads (ms) | Speedup |
 |---|---|---|---:|---:|---:|
+| | **Phase 1: Correctness & multi-head baseline** | | | | |
 | 1 | [Tiled](docs/OPTIMIZATIONS.md#1--tiled) | First correct kernel, a thread per row | 3.43¹ | — | — |
 | 2 | [Causal mask](docs/OPTIMIZATIONS.md#2--causal-mask) | Hide future keys | 8.83 | — | —¹ |
 | 3 | [Tile skipping](docs/OPTIMIZATIONS.md#3--tile-skipping) | Skip fully masked tiles | 7.40 | — | 1.19× |
 | 4 | [Multi-head](docs/OPTIMIZATIONS.md#4--multi-head) | All heads in one launch | 7.65 | 18.19 | 0.97× |
+| | **Phase 2: Register & memory hierarchy** | | | | |
 | 5 | [S in registers](docs/OPTIMIZATIONS.md#5--s-in-registers) | Scores stay in registers | 3.07 | 4.60 | 3.95× |
 | 6 | [Warp partitioning](docs/OPTIMIZATIONS.md#6--warp-partitioning) | Two threads per row | 2.72 | 5.11 | 0.90× |
 | 7 | [fp16 storage](docs/OPTIMIZATIONS.md#7--fp16-storage) | Q, K, V in half precision | 2.16 | 3.83 | 1.33× |
 | 8 | [Double buffering](docs/OPTIMIZATIONS.md#8--double-buffering) | Load the next tile early | 1.03 | 2.86 | 1.34× |
+| | **Phase 3: Tensor cores & causal pruning** | | | | |
 | 9 | [WMMA](docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ) | QKᵀ on tensor cores | 0.831 | 2.73 | 1.05× |
 | 10 | [mma.sync](docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores | 0.351 | 1.07 | 2.56× |
 | 11 | [Skip prefetch](docs/OPTIMIZATIONS.md#11--skip-aware-prefetch) | Never load a skipped tile | 0.342 | 1.01 | 1.06× |
 | 12 | [Diagonal mask](docs/OPTIMIZATIONS.md#12--diagonal-only-masking) | Mask only the diagonal | 0.340 | 0.995 | 1.01× |
 
-¹ stage 1 has no mask, so its time is non-causal and not comparable with stage 2. Times are Nsight Compute durations
-at locked base clocks; two full runs agreed to within 5%, so steps under that (stages 9, 11 and 12) are close to noise.
+¹ Stage 1 has no mask, so its time is non-causal and not comparable with stage 2. Ladder times are Nsight Compute
+durations at locked base clocks (which run ~1.35× slower than boost-clock wall time—`0.995 ms` here corresponds to the
+`0.71–0.75 ms` wall time in [Results](#results)). Two full runs agreed to within 5%, so steps under that (stages 9, 11
+and 12) are close to noise.
 
-## 5. What the profiler showed
+## What the profiler showed
 
 Most of what mattered wasn't what you'd expect going in. Each of these is written up with its counters in
 [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md).
@@ -249,7 +244,7 @@ Most of what mattered wasn't what you'd expect going in. Each of these is writte
 - **8% fewer instructions bought nothing.** Masking only the diagonal tile is what FA2 does, but the schedulers
   had room to spare. Shared memory was the limit, and that's what stages 13 and 14 go after.
 
-## 6. How it's verified
+## How it's verified
 
 No kernel got written until a reference existed, and no change was kept until it passed.
 
@@ -266,7 +261,7 @@ No kernel got written until a reference existed, and no change was kept until it
   lengths and rows built to move the running max mid-sequence. The library gets checked the same way across head
   sizes and dtypes.
 
-## 7. Use it
+## Use it
 
 ```bash
 make ext                     # builds kernels/fa2.cuh into the fa2 PyTorch extension
@@ -283,7 +278,7 @@ It uses the same layout and arguments as the official `flash_attn.flash_attn_fun
 128, any batch, length and head count, causal or not, and an optional `softmax_scale`. It's forward only for now, so no
 dropout, no grouped-query attention and no backward pass.
 
-## 8. Quick start
+## Quick start
 
 ```bash
 make fixtures        # PyTorch test cases -> fp64 references
@@ -333,7 +328,7 @@ The CI job compiles every stage and every kernel variant; hosted runners have no
 
 </details>
 
-## 9. What's next
+## What's next
 
 ### Why PyTorch's FlashAttention-2 is still faster
 
@@ -367,7 +362,7 @@ and 1024 tokens, the smallest case measured, this kernel is actually 1.1–1.5×
 instruction count. The diagnosis above comes from this kernel's counters; profiling SDPA's own kernel with the same
 69 metrics would confirm it from the other side.
 
-## 10. References
+## References
 
 **Papers**
 - Dao, Fu, Ermon, Rudra, Ré. [*FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness*](https://arxiv.org/abs/2205.14135) (2022)
