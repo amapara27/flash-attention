@@ -14,7 +14,7 @@ in and out of GPU memory. FlashAttention-2 is the algorithm that avoids that. Th
 on an RTX 3060 Ti, one profiled optimization at a time, with every kernel, the benchmarks and what each step showed.
 
 <p align="center">
-  <a href="#results">Results</a> ·
+  <a href="#performance">Performance</a> ·
   <a href="#attention-and-flashattention">Attention</a> ·
   <a href="#how-this-kernel-works">How it works</a> ·
   <a href="#the-optimization-ladder">Ladder</a> ·
@@ -35,7 +35,7 @@ on an RTX 3060 Ti, one profiled optimization at a time, with every kernel, the b
 
 ---
 
-## Results
+## Performance
 
 Here's the final kernel against PyTorch, on the same inputs and in the same process: causal attention, fp16, 4 heads
 of dimension 64, a 4096-token sequence, on a 3060 Ti.
@@ -199,23 +199,125 @@ step is kept as the exact code that was benchmarked, in [`stages/`](stages).
 Causal, 4096 tokens, d = 64, with the best tile for each stage. "Speedup" is over the previous stage, on one head up to stage 4, then on
 four heads, the same as the diagram. Each row links to its write-up.
 
-| # | Stage | What it does | 1 head (ms) | 4 heads (ms) | Speedup |
-|---|---|---|---:|---:|---:|
-| | **Phase 1: Correctness & multi-head baseline** | | | | |
-| 1 | [Tiled](docs/OPTIMIZATIONS.md#1--tiled) | First correct kernel, a thread per row | 3.43¹ | — | — |
-| 2 | [Causal mask](docs/OPTIMIZATIONS.md#2--causal-mask) | Hide future keys | 8.83 | — | —¹ |
-| 3 | [Tile skipping](docs/OPTIMIZATIONS.md#3--tile-skipping) | Skip fully masked tiles | 7.40 | — | 1.19× |
-| 4 | [Multi-head](docs/OPTIMIZATIONS.md#4--multi-head) | All heads in one launch | 7.65 | 18.19 | 0.97× |
-| | **Phase 2: Register & memory hierarchy** | | | | |
-| 5 | [S in registers](docs/OPTIMIZATIONS.md#5--s-in-registers) | Scores stay in registers | 3.07 | 4.60 | 3.95× |
-| 6 | [Warp partitioning](docs/OPTIMIZATIONS.md#6--warp-partitioning) | Two threads per row | 2.72 | 5.11 | 0.90× |
-| 7 | [fp16 storage](docs/OPTIMIZATIONS.md#7--fp16-storage) | Q, K, V in half precision | 2.16 | 3.83 | 1.33× |
-| 8 | [Double buffering](docs/OPTIMIZATIONS.md#8--double-buffering) | Load the next tile early | 1.03 | 2.86 | 1.34× |
-| | **Phase 3: Tensor cores & causal pruning** | | | | |
-| 9 | [WMMA](docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ) | QKᵀ on tensor cores | 0.831 | 2.73 | 1.05× |
-| 10 | [mma.sync](docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores) | Both matmuls on tensor cores | 0.351 | 1.07 | 2.56× |
-| 11 | [Skip prefetch](docs/OPTIMIZATIONS.md#11--skip-aware-prefetch) | Never load a skipped tile | 0.342 | 1.01 | 1.06× |
-| 12 | [Diagonal mask](docs/OPTIMIZATIONS.md#12--diagonal-only-masking) | Mask only the diagonal | 0.340 | 0.995 | 1.01× |
+<table>
+  <thead>
+    <tr>
+      <th>#</th>
+      <th>Stage</th>
+      <th>What it does</th>
+      <th align="right">1 head (ms)</th>
+      <th align="right">4 heads (ms)</th>
+      <th align="right">Speedup</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td colspan="6"><strong>Phase 1: Correctness &amp; multi-head baseline</strong></td>
+    </tr>
+    <tr>
+      <td>1</td>
+      <td><a href="docs/OPTIMIZATIONS.md#1--tiled">Tiled</a></td>
+      <td>First correct kernel, a thread per row</td>
+      <td align="right">3.43¹</td>
+      <td align="right">—</td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td>2</td>
+      <td><a href="docs/OPTIMIZATIONS.md#2--causal-mask">Causal mask</a></td>
+      <td>Hide future keys</td>
+      <td align="right">8.83</td>
+      <td align="right">—</td>
+      <td align="right">—¹</td>
+    </tr>
+    <tr>
+      <td>3</td>
+      <td><a href="docs/OPTIMIZATIONS.md#3--tile-skipping">Tile skipping</a></td>
+      <td>Skip fully masked tiles</td>
+      <td align="right">7.40</td>
+      <td align="right">—</td>
+      <td align="right">1.19×</td>
+    </tr>
+    <tr>
+      <td>4</td>
+      <td><a href="docs/OPTIMIZATIONS.md#4--multi-head">Multi-head</a></td>
+      <td>All heads in one launch</td>
+      <td align="right">7.65</td>
+      <td align="right">18.19</td>
+      <td align="right">0.97×</td>
+    </tr>
+    <tr>
+      <td colspan="6"><strong>Phase 2: Register &amp; memory hierarchy</strong></td>
+    </tr>
+    <tr>
+      <td>5</td>
+      <td><a href="docs/OPTIMIZATIONS.md#5--s-in-registers">S in registers</a></td>
+      <td>Scores stay in registers</td>
+      <td align="right">3.07</td>
+      <td align="right">4.60</td>
+      <td align="right">3.95×</td>
+    </tr>
+    <tr>
+      <td>6</td>
+      <td><a href="docs/OPTIMIZATIONS.md#6--warp-partitioning">Warp partitioning</a></td>
+      <td>Two threads per row</td>
+      <td align="right">2.72</td>
+      <td align="right">5.11</td>
+      <td align="right">0.90×</td>
+    </tr>
+    <tr>
+      <td>7</td>
+      <td><a href="docs/OPTIMIZATIONS.md#7--fp16-storage">fp16 storage</a></td>
+      <td>Q, K, V in half precision</td>
+      <td align="right">2.16</td>
+      <td align="right">3.83</td>
+      <td align="right">1.33×</td>
+    </tr>
+    <tr>
+      <td>8</td>
+      <td><a href="docs/OPTIMIZATIONS.md#8--double-buffering">Double buffering</a></td>
+      <td>Load the next tile early</td>
+      <td align="right">1.03</td>
+      <td align="right">2.86</td>
+      <td align="right">1.34×</td>
+    </tr>
+    <tr>
+      <td colspan="6"><strong>Phase 3: Tensor cores &amp; causal pruning</strong></td>
+    </tr>
+    <tr>
+      <td>9</td>
+      <td><a href="docs/OPTIMIZATIONS.md#9--wmma-tensor-cores-for-qkᵀ">WMMA</a></td>
+      <td>QKᵀ on tensor cores</td>
+      <td align="right">0.831</td>
+      <td align="right">2.73</td>
+      <td align="right">1.05×</td>
+    </tr>
+    <tr>
+      <td>10</td>
+      <td><a href="docs/OPTIMIZATIONS.md#10--mmasync-both-matmuls-on-tensor-cores">mma.sync</a></td>
+      <td>Both matmuls on tensor cores</td>
+      <td align="right">0.351</td>
+      <td align="right">1.07</td>
+      <td align="right">2.56×</td>
+    </tr>
+    <tr>
+      <td>11</td>
+      <td><a href="docs/OPTIMIZATIONS.md#11--skip-aware-prefetch">Skip prefetch</a></td>
+      <td>Never load a skipped tile</td>
+      <td align="right">0.342</td>
+      <td align="right">1.01</td>
+      <td align="right">1.06×</td>
+    </tr>
+    <tr>
+      <td>12</td>
+      <td><a href="docs/OPTIMIZATIONS.md#12--diagonal-only-masking">Diagonal mask</a></td>
+      <td>Mask only the diagonal</td>
+      <td align="right">0.340</td>
+      <td align="right">0.995</td>
+      <td align="right">1.01×</td>
+    </tr>
+  </tbody>
+</table>
 
 ¹ Stage 1 has no mask, so its time is non-causal and not comparable with stage 2. Ladder times are Nsight Compute
 durations at locked base clocks (which run ~1.35× slower than boost-clock wall time—`0.995 ms` here corresponds to the
